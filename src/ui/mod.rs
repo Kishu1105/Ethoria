@@ -28,6 +28,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState, waveform: &mut Waveform) {
     dashboard::show(ui, content, state, colors, waveform);
     if matches!(state.exit, Exit::Confirm | Exit::Waiting(_)) {
         dialog::exit(ui.ctx(), state, colors);
+    } else if let Some(action) = state.confirm {
+        dialog::confirm(ui.ctx(), state, colors, action);
     } else if state.draft.is_some() {
         dialog::show(ui.ctx(), state, colors, opening);
     }

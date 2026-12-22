@@ -3,14 +3,15 @@
 use super::filename::validate;
 use std::{
     fs::{File, OpenOptions},
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Seek, SeekFrom, Write},
     mem::{offset_of, size_of},
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_DISPOSITION_INFO, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
-    FileDispositionInfo, FileRenameInfo, SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
+    FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle, SetFileInformationByHandle,
 };
 
 fn explain(err: io::Error, fallback: &'static str) -> &'static str {
@@ -31,10 +32,31 @@ fn write_bytes(writer: &mut impl Write, bytes: &[u8]) -> Result<(), &'static str
         .map_err(|e| explain(e, "Could not write to the destination."))
 }
 
+const BUFFER: usize = 256 * 1024;
+const UNAVAILABLE: &str = "Saved file missing, moved or modified. Choose Restart to start over.";
+
+fn identity(file: &File) -> Result<(u32, u32, u32), &'static str> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file remains open for the call and info is a complete writable structure.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0
+        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || info.nNumberOfLinks != 1
+    {
+        return Err(UNAVAILABLE);
+    }
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
 pub struct Partial {
     writer: BufWriter<File>,
     folder: PathBuf,
-    published: bool,
+    path: PathBuf,
+    finalized: bool,
 }
 
 impl Partial {
@@ -55,18 +77,20 @@ impl Partial {
             } else {
                 format!("{name}.{n}.part")
             };
+            let path = folder.join(partial);
             let file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .share_mode(0)
                 .access_mode(FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE)
-                .open(folder.join(partial));
+                .open(&path);
             match file {
                 Ok(file) => {
                     return Ok(Self {
-                        writer: BufWriter::with_capacity(256 * 1024, file),
+                        writer: BufWriter::with_capacity(BUFFER, file),
+                        path,
                         folder,
-                        published: false,
+                        finalized: false,
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -97,6 +121,86 @@ impl Partial {
         Ok(())
     }
 
+    // The original handle stays exclusive while paused. No reopening for
+    // writing, and no 256 KiB buffer retained for each inactive record.
+    fn rebuffer(&mut self, capacity: usize) -> Result<(), &'static str> {
+        let copy = self.writer.get_ref().try_clone().map_err(|_| UNAVAILABLE)?;
+        let old = std::mem::replace(&mut self.writer, BufWriter::with_capacity(capacity, copy));
+        // Callers have either synced all bytes or explicitly requested rollback.
+        drop(old.into_parts());
+        Ok(())
+    }
+
+    pub fn park(&mut self, bytes: u64) -> Result<(), &'static str> {
+        self.finish_writes(bytes)?;
+        self.rebuffer(0)
+    }
+
+    pub fn rollback(&mut self, offset: u64) -> Result<(), &'static str> {
+        self.rebuffer(0)?;
+        let file = self.writer.get_mut();
+        file.set_len(offset)
+            .and_then(|_| file.seek(SeekFrom::Start(offset)))
+            .map_err(|_| UNAVAILABLE)?;
+        self.finish_writes(offset)
+    }
+
+    pub fn verify(&self, requested: &Path, offset: u64) -> Result<u64, &'static str> {
+        if requested.canonicalize().map_err(|_| UNAVAILABLE)? != self.folder {
+            return Err(UNAVAILABLE);
+        }
+        // Metadata-only access is compatible with the existing exclusive writer.
+        // OPEN_REPARSE_POINT inspects any substituted link instead of following it.
+        let probe = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&self.path)
+            .map_err(|_| UNAVAILABLE)?;
+        let original = self.writer.get_ref();
+        let actual = original.metadata().map_err(|_| UNAVAILABLE)?.len();
+        if identity(original)? != identity(&probe)? || actual != offset {
+            return Err(UNAVAILABLE);
+        }
+        Ok(actual)
+    }
+
+    pub fn resume_writes(&mut self, requested: &Path, offset: u64) -> Result<(), &'static str> {
+        self.verify(requested, offset)?;
+        if self
+            .writer
+            .get_mut()
+            .stream_position()
+            .map_err(|_| UNAVAILABLE)?
+            != offset
+        {
+            return Err(UNAVAILABLE);
+        }
+        self.rebuffer(BUFFER)
+    }
+
+    pub fn discard(mut self) -> Result<(), &'static str> {
+        self.mark_for_deletion()?;
+        self.finalized = true;
+        Ok(())
+    }
+    fn mark_for_deletion(&self) -> Result<(), &'static str> {
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: both the exclusive handle and disposition remain live for the call.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                self.writer.get_ref().as_raw_handle(),
+                FileDispositionInfo,
+                (&raw const info).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            Err("Windows could not remove the partial file.")
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn publish(&mut self, name: &str) -> Result<String, &'static str> {
         validate(name)?;
         let (stem, suffix) = name
@@ -111,7 +215,7 @@ impl Partial {
             };
             match rename_exclusive(self.writer.get_ref(), &self.folder.join(&candidate)) {
                 Ok(()) => {
-                    self.published = true;
+                    self.finalized = true;
                     return Ok(candidate);
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -129,18 +233,9 @@ impl Partial {
 
 impl Drop for Partial {
     fn drop(&mut self) {
-        if !self.published {
-            let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-            // SAFETY: the handle and correctly sized disposition remain live during the call.
-            // If Windows refuses, leave the partial in place. Never delete by a guessed path.
-            unsafe {
-                SetFileInformationByHandle(
-                    self.writer.get_ref().as_raw_handle(),
-                    FileDispositionInfo,
-                    (&raw const info).cast(),
-                    size_of::<FILE_DISPOSITION_INFO>() as u32,
-                );
-            }
+        if !self.finalized {
+            // Never remove a file by path, even if handle-based cleanup fails.
+            let _ = self.mark_for_deletion();
         }
     }
 }
@@ -187,6 +282,31 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn resume_checks_missing_replaced_modified_and_wrong_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut partial = Partial::create(dir.path(), "safe.zip").unwrap();
+        partial.write(b"kept").unwrap();
+        partial.park(4).unwrap();
+        let path = partial.path.clone();
+        assert_eq!(partial.verify(dir.path(), 4), Ok(4));
+        // The OS prevents renaming the exclusively held file. Substitute
+        // the recorded lookup path to exercise the same failure branches.
+        partial.path = dir.path().join("missing.part");
+        assert!(partial.verify(dir.path(), 4).is_err());
+        std::fs::write(&partial.path, b"also").unwrap();
+        assert!(partial.verify(dir.path(), 4).is_err());
+        partial.path = path;
+        assert!(partial.verify(dir.path().parent().unwrap(), 4).is_err());
+        partial.writer.get_ref().set_len(3).unwrap();
+        assert!(partial.verify(dir.path(), 4).is_err());
+        drop(partial);
+        assert_eq!(
+            std::fs::read(dir.path().join("missing.part")).unwrap(),
+            b"also"
+        );
     }
 
     #[test]

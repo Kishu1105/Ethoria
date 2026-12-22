@@ -5,6 +5,7 @@ mod download;
 mod folders;
 mod models;
 mod ui;
+mod window;
 
 use eframe::egui;
 
@@ -18,6 +19,7 @@ fn main() -> eframe::Result {
             .with_icon(ui::window_icon()),
         renderer: eframe::Renderer::Glow,
         centered: true,
+        window_builder: Some(Box::new(window::fit_to_work_area)),
         ..Default::default()
     };
     eframe::run_native(

@@ -200,3 +200,101 @@ fn live_progress_and_both_close_choices_during_a_stalled_download() {
     drop(release);
     server.join().unwrap();
 }
+
+#[test]
+fn paused_row_counts_idle_filter_remove_warning_and_shutdown() {
+    use crate::{
+        app::{Confirm, Exit},
+        download::{Request, Status},
+    };
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+        time::Instant,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/sample.ZIP", listener.local_addr().unwrap());
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        for line in BufReader::new(&socket).lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nETag: \"tag\"\r\n\r\nabcd")
+            .unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(12));
+    });
+    let mut app = Dashboard::new();
+    assert!(app.state.library.start(Request {
+        url: url.parse().unwrap(),
+        folder: dir.path().into(),
+        edited: None
+    }));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while app.state.library.rate() == 0 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(15));
+        app.frame(vec![]);
+    }
+    app.click(pos2(1036., 352.));
+    while app.state.library.active() {
+        assert!(Instant::now() < deadline);
+        app.frame(vec![]);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let counts = app.state.counts();
+    assert_eq!(
+        (counts.active, counts.paused, counts.completed, counts.total),
+        (0, 1, 0, 1)
+    );
+    app.click(pos2(90., 228.));
+    assert_eq!(app.state.category, Category::Paused);
+    for _ in 0..6 {
+        app.frame(vec![]);
+    }
+    assert_eq!(app.frame(vec![]), Duration::MAX);
+    assert!(
+        app.labels
+            .iter()
+            .any(|s| s.contains("Paused") && s.contains("0 B/s"))
+    );
+    assert!(app.labels.iter().any(|s| s == "50.0%"));
+    app.click(pos2(1146., 352.));
+    assert!(matches!(app.state.confirm, Some(Confirm::Remove(_))));
+    assert!(app.labels.iter().any(|s| s.contains("discards")));
+    app.state.confirm = None;
+    app.frame(vec![]);
+    for x in [510., 710.] {
+        app.close_requested = true;
+        app.frame(vec![]);
+        app.frame(vec![]);
+        assert!(matches!(app.state.exit, Exit::Confirm));
+        assert!(app.labels.iter().any(|s| s.contains("cannot be recovered")));
+        assert!(!app.close_sent);
+        app.click(pos2(x, 426.));
+        if x == 510. {
+            assert!(matches!(app.state.exit, Exit::Open));
+            assert!(app.state.library.has_paused());
+        }
+    }
+    while !app.close_sent {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+        app.frame(vec![]);
+    }
+    assert_eq!(
+        app.state.library.records()[0].current.status,
+        Status::Cancelled
+    );
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    drop(release);
+    server.join().unwrap();
+}

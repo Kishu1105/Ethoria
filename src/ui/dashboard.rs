@@ -73,7 +73,9 @@ fn header(ui: &mut Ui, rect: Rect, state: &mut AppState, colors: Palette) {
         vec2(CONTROL, CONTROL),
     );
     let search_id = Id::unique("search-input");
-    let shortcuts = state.draft.is_none() && matches!(state.exit, crate::app::Exit::Open);
+    let shortcuts = state.confirm.is_none()
+        && state.draft.is_none()
+        && matches!(state.exit, crate::app::Exit::Open);
     let mut focus_search = shortcuts && ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::F));
     let escape = shortcuts && ui.input(|i| i.key_pressed(Key::Escape));
     if state.search.is_none() {

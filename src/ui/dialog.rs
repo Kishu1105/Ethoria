@@ -4,7 +4,7 @@ use super::{
     theme::{self, CONTROL, PANEL_RADIUS, Palette, RADIUS},
 };
 use crate::{
-    app::{AppState, Exit},
+    app::{AppState, Confirm, Exit},
     download::filename,
     folders::Action,
     models::{Category, DownloadMode},
@@ -204,6 +204,66 @@ pub fn show(ctx: &Context, state: &mut AppState, colors: Palette, opening: bool)
     }
 }
 
+pub fn confirm(ctx: &Context, state: &mut AppState, colors: Palette, action: Confirm) {
+    let (title, desc, button) = match action {
+        Confirm::Restart(_) => (
+            "Restart download?",
+            "Discard saved progress and download the file from the beginning?",
+            "Restart Download",
+        ),
+        Confirm::Remove(_) => (
+            "Remove paused download?",
+            "Removing this download discards its saved progress.",
+            "Discard and remove",
+        ),
+    };
+    let mut accepted = false;
+    let response = modal("confirm-progress", colors).show(ctx, |ui| {
+        ui.set_width(430.);
+        ui.label(
+            RichText::new(title)
+                .font(theme::strong(theme::TITLE))
+                .color(colors.text),
+        );
+        ui.add_space(12.);
+        ui.label(
+            RichText::new(desc)
+                .font(theme::BODY)
+                .color(colors.secondary),
+        );
+        ui.add_space(24.);
+        let (area, _) = ui.allocate_exact_size(vec2(430., CONTROL), Sense::hover());
+        if components::action(
+            ui,
+            Rect::from_min_size(area.min + vec2(108., 0.), vec2(116., CONTROL)),
+            "Keep paused",
+            None,
+            false,
+            colors,
+        ) {
+            ui.close();
+        }
+        accepted = components::action(
+            ui,
+            Rect::from_min_size(area.min + vec2(234., 0.), vec2(196., CONTROL)),
+            button,
+            None,
+            true,
+            colors,
+        );
+    });
+    if response.should_close() {
+        state.confirm = None;
+    } else if accepted {
+        state.confirm = None;
+        match action {
+            Confirm::Restart(id) => super::download_row::continue_download(state, id, true),
+            Confirm::Remove(id) => state.library.discard(id, true),
+        }
+        ctx.request_repaint();
+    }
+}
+
 pub fn exit(ctx: &Context, state: &mut AppState, colors: Palette) {
     let response = modal("confirm-exit", colors).show(ctx, |ui| {
         let (body, _) = ui.allocate_exact_size(vec2(408., 142.), Sense::hover());
@@ -219,6 +279,11 @@ pub fn exit(ctx: &Context, state: &mut AppState, colors: Palette) {
             (
                 "Cancelling download…",
                 "Finishing cleanup before closing Ethoria.",
+            )
+        } else if state.library.has_paused() {
+            (
+                "Discard unfinished downloads?",
+                "Paused progress cannot be recovered after you exit.",
             )
         } else {
             (
@@ -244,7 +309,11 @@ pub fn exit(ctx: &Context, state: &mut AppState, colors: Palette) {
             && components::action(
                 ui,
                 Rect::from_min_size(at(32., 102.), vec2(178., CONTROL)),
-                "Keep downloading",
+                if state.library.has_paused() {
+                    "Return to Ethoria"
+                } else {
+                    "Keep downloading"
+                },
                 None,
                 false,
                 colors,
@@ -256,7 +325,13 @@ pub fn exit(ctx: &Context, state: &mut AppState, colors: Palette) {
             && components::action(
                 ui,
                 Rect::from_min_size(at(220., 102.), vec2(188., CONTROL)),
-                if slow { "Exit now" } else { "Cancel and exit" },
+                if slow {
+                    "Exit now"
+                } else if state.library.has_paused() {
+                    "Discard all and exit"
+                } else {
+                    "Cancel and exit"
+                },
                 None,
                 true,
                 colors,
@@ -266,7 +341,8 @@ pub fn exit(ctx: &Context, state: &mut AppState, colors: Palette) {
                 state.exit = Exit::Force;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             } else {
-                state.library.cancel();
+                state.library.discard_all();
+                ctx.request_repaint();
                 state.exit = Exit::Waiting(std::time::Instant::now());
             }
         }

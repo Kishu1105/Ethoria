@@ -65,6 +65,12 @@ pub enum Exit {
     Force,
 }
 
+#[derive(Clone, Copy)]
+pub enum Confirm {
+    Restart(u64),
+    Remove(u64),
+}
+
 pub struct AppState {
     pub category: Category,
     pub theme: Theme,
@@ -74,6 +80,7 @@ pub struct AppState {
     pub library: Library,
     pub destination: Option<PathBuf>,
     pub exit: Exit,
+    pub confirm: Option<Confirm>,
     pub folder_error: Option<&'static str>,
     pub pending: Option<folders::Pending>,
 }
@@ -89,6 +96,7 @@ impl Default for AppState {
             library: Library::default(),
             destination: None,
             exit: Exit::Open,
+            confirm: None,
             folder_error: None,
             pending: None,
         }
@@ -115,7 +123,12 @@ impl AppState {
                 .filter(|r| r.current.status == Status::Completed)
                 .count(),
             active: usize::from(self.library.active()),
-            paused: 0,
+            paused: self
+                .library
+                .records()
+                .iter()
+                .filter(|r| matches!(r.current.status, Status::Paused(_)))
+                .count(),
         }
     }
     pub fn folder_action(&mut self, action: Action, ctx: &egui::Context) {
@@ -151,14 +164,24 @@ impl AppState {
     pub(crate) fn update(&mut self, ctx: &egui::Context) {
         self.poll_folder();
         self.library.poll();
-        if self.library.active() {
+        if matches!(self.exit, Exit::Waiting(_)) {
+            self.library.discard_all();
+        }
+        let busy = self.library.active() || self.library.cleaning();
+        if busy || self.library.has_paused() {
             if ctx.input(|i| i.viewport().close_requested()) && !matches!(self.exit, Exit::Force) {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 if matches!(self.exit, Exit::Open) {
                     self.exit = Exit::Confirm;
                 }
             }
-            ctx.request_repaint_after(Duration::from_millis(200));
+            if busy {
+                ctx.request_repaint_after(Duration::from_millis(if self.library.cleaning() {
+                    30
+                } else {
+                    200
+                }));
+            }
         } else if matches!(self.exit, Exit::Waiting(_)) {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         } else {

@@ -5,9 +5,9 @@ use super::{
     theme::{self, Palette},
 };
 use crate::{
-    app::AppState,
+    app::{AppState, Confirm},
     download::{
-        Record, Status,
+        PauseReason, Record, Status,
         progress::{size, time},
     },
     folders,
@@ -16,10 +16,30 @@ use crate::{
 use eframe::egui::{Align2, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 
 enum Command {
+    Pause,
+    Resume(u64),
+    Restart(u64),
+    Discard(u64),
     Cancel,
     Retry(u64),
     Remove(u64),
     Explore(std::path::PathBuf),
+}
+
+pub fn continue_download(state: &mut AppState, id: u64, restart: bool) {
+    if state.library.active() {
+        state.folder_error = Some("Pause or finish the active transfer first.");
+    } else if state.library.continue_download(id, restart) {
+        state.mode = crate::models::DownloadMode::Normal;
+        state.destination = state
+            .library
+            .records()
+            .first()
+            .map(|r| r.request.folder.clone());
+        state.folder_error = None;
+        state.category = Category::All;
+        state.search = None;
+    }
 }
 
 pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
@@ -66,7 +86,28 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
                 }
             }
         });
+    // A double-click can span two states. Do not apply its second click
+    // to a new control that just appeared under the pointer.
+    if command.is_some()
+        && ui.input(|i| {
+            i.pointer.any_click()
+                && i.pointer
+                    .button_double_clicked(eframe::egui::PointerButton::Primary)
+        })
+    {
+        return;
+    }
     match command {
+        Some(Command::Pause) => state.library.pause(),
+        Some(Command::Resume(id)) => continue_download(state, id, false),
+        Some(Command::Restart(_)) if state.library.active() => {
+            state.folder_error = Some("Pause or finish the active transfer first.")
+        }
+        Some(Command::Restart(id)) => state.confirm = Some(Confirm::Restart(id)),
+        Some(Command::Discard(_)) if state.library.cleaning() => {
+            state.folder_error = Some("Finishing the previous cancellation. Please try again.")
+        }
+        Some(Command::Discard(id)) => state.library.discard(id, false),
         Some(Command::Cancel) => state.library.cancel(),
         Some(Command::Retry(_)) if state.library.active() => {
             state.folder_error = Some("Finish the active transfer before retrying.")
@@ -82,6 +123,13 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
             state.folder_error = None;
             state.category = Category::All;
             state.search = None;
+        }
+        Some(Command::Remove(id))
+            if records
+                .iter()
+                .any(|r| r.id == id && matches!(r.current.status, Status::Paused(_))) =>
+        {
+            state.confirm = Some(Confirm::Remove(id))
         }
         Some(Command::Remove(id)) => state.library.remove(id),
         Some(Command::Explore(path)) => {
@@ -108,8 +156,9 @@ fn row(ui: &Ui, rect: Rect, record: &Record, colors: Palette) -> Option<Command>
         Stroke::new(1., colors.line),
     );
 
-    let active = current.status.active();
-    let end = right - if active { 100. } else { 138. };
+    let active = current.status.active() || current.status == Status::Discarding;
+    let paused = matches!(current.status, Status::Paused(_));
+    let end = right - if paused { 222. } else { 138. };
     let title = Rect::from_min_max(pos2(left, top + 9.), pos2(end - 68., top + 36.));
     let path = record.request.folder.join(&current.name);
     components::clipped(
@@ -153,12 +202,54 @@ fn row(ui: &Ui, rect: Rect, record: &Record, colors: Palette) -> Option<Command>
             }
         }
         status => {
-            if status != Status::Cancelling
-                && components::action(ui, action, "Cancel", None, false, colors)
+            if matches!(
+                status,
+                Status::Connecting | Status::Downloading | Status::Resuming
+            ) && components::action(ui, action, "Cancel", None, false, colors)
             {
-                command = Some(Command::Cancel);
+                command = Some(Command::Cancel)
             }
-            let bar = Rect::from_min_max(pos2(left, top + 67.), pos2(end, top + 70.));
+            let icon = Rect::from_center_size(pos2(right - 126., top + 41.), vec2(34., 34.));
+            if status == Status::Downloading
+                && components::icon_button(ui, icon, "Pause download", Icon::Pause, colors)
+            {
+                command = Some(Command::Pause)
+            }
+            if let Status::Paused(reason) = status {
+                let resume = Rect::from_min_size(pos2(right - 214., top + 24.), vec2(97., 34.));
+                if matches!(reason, PauseReason::Restart(_)) {
+                    if components::action(ui, resume, "Restart", None, false, colors) {
+                        command = Some(Command::Restart(record.id))
+                    }
+                } else if components::action(ui, resume, "Resume", Some(Icon::Play), false, colors)
+                {
+                    command = Some(Command::Resume(record.id))
+                }
+                if components::action(
+                    ui,
+                    Rect::from_min_size(pos2(right - 110., top + 24.), vec2(72., 34.)),
+                    "Cancel",
+                    None,
+                    false,
+                    colors,
+                ) {
+                    command = Some(Command::Discard(record.id))
+                }
+                let info = match reason {
+                    PauseReason::Ready => "Saved until you exit Ethoria.",
+                    PauseReason::Restart(msg) | PauseReason::Retry(msg) => msg,
+                };
+                components::clipped(
+                    ui,
+                    Rect::from_min_max(pos2(left, top + 49.), pos2(end, top + 70.)),
+                    info,
+                    theme::CAPTION,
+                    colors.secondary,
+                    info,
+                );
+            }
+            let y = top + if paused { 73. } else { 67. };
+            let bar = Rect::from_min_max(pos2(left, y), pos2(end, y + 3.));
             p.rect_filled(bar, 2, colors.border);
             if let Some(fraction) = stats.fraction() {
                 let mut done = bar;
@@ -183,6 +274,14 @@ fn row(ui: &Ui, rect: Rect, record: &Record, colors: Palette) -> Option<Command>
                 }
             }
             match status {
+                Status::Paused(_) => format!(
+                    "Paused   ·   {} / {}   ·   0 B/s",
+                    size(stats.bytes),
+                    stats.total.map(size).unwrap_or_else(|| "unknown".into())
+                ),
+                Status::Pausing => "Pausing…".into(),
+                Status::Resuming => "Checking saved file…".into(),
+                Status::Discarding => "Discarding saved file…".into(),
                 Status::Connecting => "Connecting…".into(),
                 Status::Cancelling => "Cancelling…".into(),
                 _ => {
@@ -197,7 +296,11 @@ fn row(ui: &Ui, rect: Rect, record: &Record, colors: Palette) -> Option<Command>
             }
         }
     };
-    let detail = Rect::from_min_max(pos2(left, top + 35.), pos2(end, top + 63.));
+    let detail = if paused {
+        Rect::from_min_max(pos2(left, top + 30.), pos2(end, top + 50.))
+    } else {
+        Rect::from_min_max(pos2(left, top + 35.), pos2(end, top + 63.))
+    };
     components::clipped(
         ui,
         detail,
@@ -207,7 +310,19 @@ fn row(ui: &Ui, rect: Rect, record: &Record, colors: Palette) -> Option<Command>
         &details,
     );
     let remove = Rect::from_center_size(pos2(right - 16., top + 41.), vec2(32., 34.));
-    if !active && components::icon_button(ui, remove, "Remove from list", Icon::Close, colors) {
+    if !active
+        && components::icon_button(
+            ui,
+            remove,
+            if paused {
+                "Remove and discard saved progress"
+            } else {
+                "Remove from list"
+            },
+            Icon::Close,
+            colors,
+        )
+    {
         command = Some(Command::Remove(record.id));
     }
     command

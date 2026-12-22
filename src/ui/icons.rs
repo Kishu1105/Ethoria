@@ -51,6 +51,7 @@ pub enum Icon {
     Grid,
     Download,
     Pause,
+    Play,
     Check,
     Box,
     Archive,
@@ -90,6 +91,13 @@ impl Icon {
             );
         };
         match self {
+            Self::Play => {
+                p.add(eframe::egui::Shape::convex_polygon(
+                    vec![pt(-5., -7.), pt(7., 0.), pt(-5., 7.)],
+                    color,
+                    Stroke::NONE,
+                ));
+            }
             Self::Grid => {
                 for x in [-7.0, 1.5] {
                     for y in [-7.0, 1.5] {

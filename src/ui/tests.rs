@@ -1,0 +1,202 @@
+use std::time::Duration;
+
+use eframe::egui::{
+    Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportId, pos2, vec2,
+};
+
+use super::{AppState, Waveform, show, theme};
+use crate::models::Category;
+
+/// Exercise the real widgets without starting a native event loop.
+#[derive(Default)]
+struct Dashboard {
+    ctx: Context,
+    state: AppState,
+    wave: Waveform,
+    close_requested: bool,
+    close_sent: bool,
+    labels: Vec<String>,
+}
+
+impl Dashboard {
+    fn new() -> Self {
+        let mut app = Self::default();
+        theme::install(&app.ctx, app.state.theme, theme::fonts());
+        app.frame(vec![]);
+        app
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> Duration {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 750.))),
+            events,
+            ..Default::default()
+        };
+        if std::mem::take(&mut self.close_requested) {
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .events
+                .push(eframe::egui::ViewportEvent::Close);
+        }
+        let mut output = self.ctx.run_ui(input, |ui| {
+            self.state.update(ui.ctx());
+            show(ui, &mut self.state, &mut self.wave);
+        });
+        self.close_sent = output.viewport_output[&ViewportId::ROOT]
+            .commands
+            .iter()
+            .any(|c| matches!(c, eframe::egui::ViewportCommand::Close));
+        self.labels = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                eframe::egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        // There is no renderer to upload font textures in these headless tests.
+        output.textures_delta.clear();
+        output.viewport_output[&ViewportId::ROOT].repaint_delay
+    }
+
+    fn click(&mut self, pos: Pos2) {
+        for pressed in [true, false] {
+            self.frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        self.frame(vec![]);
+    }
+}
+
+#[test]
+fn sidebar_selects_distinct_library_and_file_type_filters() {
+    let mut app = Dashboard::new();
+    for (y, expected) in [
+        (185., Category::Active),
+        (452., Category::Zip),
+        (409., Category::Archives),
+        (142., Category::All),
+    ] {
+        app.click(pos2(90., y));
+        assert_eq!(app.state.category, expected);
+    }
+}
+
+#[test]
+fn search_accepts_text_immediately_and_clears_on_close() {
+    let mut app = Dashboard::new();
+    app.click(pos2(978., 49.));
+    app.frame(vec![Event::Text("report".into())]);
+    assert_eq!(app.state.search.as_deref(), Some("report"));
+    app.click(pos2(978., 49.));
+    assert!(app.state.search.is_none());
+}
+
+#[test]
+fn new_download_accepts_a_url_without_a_second_click() {
+    let mut app = Dashboard::new();
+    app.click(pos2(1090., 49.));
+    let url = "https://example.org/release.zip";
+    app.frame(vec![Event::Paste(url.into())]);
+    assert_eq!(app.state.draft.as_ref().unwrap().url, url);
+    assert_eq!(app.state.draft.as_ref().unwrap().name, "release.zip");
+    app.click(pos2(750., 583.));
+    assert!(app.state.draft.is_some(), "No folder has been chosen");
+    app.click(pos2(620., 583.));
+    assert!(app.state.draft.is_none());
+}
+
+#[test]
+fn idle_dashboard_does_not_schedule_continuous_repaints() {
+    let mut app = Dashboard::new();
+    for _ in 0..5 {
+        app.frame(vec![]);
+    }
+    assert_eq!(app.frame(vec![]), Duration::MAX);
+}
+
+#[test]
+fn live_progress_and_both_close_choices_during_a_stalled_download() {
+    use crate::{app::Exit, download::Status};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+        time::Instant,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/slow.zip", listener.local_addr().unwrap());
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        for line in BufReader::new(&socket).lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20000\r\n\r\n")
+            .unwrap();
+        socket.write_all(&[42; 10_000]).unwrap();
+        // Hold the connection open until the UI has cancelled the transfer.
+        let _ = wait.recv_timeout(Duration::from_secs(15));
+    });
+    let mut app = Dashboard::new();
+    app.state.destination = Some(dir.path().to_owned());
+    app.click(pos2(1090., 49.));
+    app.frame(vec![Event::Paste(url)]);
+    app.frame(vec![]);
+    app.click(pos2(750., 583.));
+    assert!(app.state.library.active());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.state.library.rate() == 0 {
+        assert!(Instant::now() < deadline, "No speed sample");
+        thread::sleep(Duration::from_millis(20));
+        app.frame(vec![]);
+    }
+    assert!(app.labels.iter().any(|s| s == "50.0%"));
+    assert!(app.labels.iter().any(|s| s.contains("10.0 KB / 20.0 KB")
+        && s.contains("KB/s")
+        && s.contains("ETA")
+        && !s.contains("unknown")));
+    for x in [510., 710.] {
+        app.close_requested = true;
+        app.frame(vec![]);
+        app.frame(vec![]);
+        assert!(matches!(app.state.exit, Exit::Confirm));
+        assert!(!app.close_sent);
+        app.click(pos2(x, 426.));
+        if x == 510. {
+            assert!(matches!(app.state.exit, Exit::Open));
+            assert!(app.state.library.active());
+        }
+    }
+    while !app.close_sent {
+        assert!(
+            Instant::now() < deadline,
+            "The window did not request a clean exit"
+        );
+        thread::sleep(Duration::from_millis(10));
+        app.frame(vec![]);
+    }
+    assert_eq!(
+        app.state.library.records()[0].current.status,
+        Status::Cancelled
+    );
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    drop(release);
+    server.join().unwrap();
+}

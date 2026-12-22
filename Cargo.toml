@@ -1,0 +1,17 @@
+[package]
+name = "ethoria"
+version = "0.1.0"
+edition = "2024"
+description = "Ethoria Download Manager for Windows"
+publish = false
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+percent-encoding = "2.3"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
+rfd = { version = "0.18", default-features = false }
+tokio = { version = "1.55", features = ["rt", "time", "sync", "net", "macros"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell"] }
+
+[dev-dependencies]
+tempfile = "3"

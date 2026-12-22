@@ -1,0 +1,46 @@
+# Ethoria development guidelines
+
+## Product and scope
+
+Ethoria Download Manager is an independent, native Windows 10 and 11 x64 desktop application. The Cargo binary is `ethoria`, written in Rust 2024. Build toward an open-source release with reliable transfers, low idle CPU and memory use, and a clear interface. The owner is new to Rust. Explain visible changes, commands, limitations and decisions in plain language.
+
+The Phase 1 baseline is the desktop interface. Until the owner requests engine work, keep Start Download disabled and the empty library honest. Do not create sample downloads, simulate traffic or display invented statistics. Keep the release executable free of a console window.
+
+## Engineering
+
+- Write application logic and UI only in Rust. Use eframe and its egui re-export. Keep the interface native. Avoid web runtimes and embedded browsers.
+- Keep startup in `main.rs`, session state in `app.rs`, models in `src/models` and rendering in `src/ui`. Use enums for categories and download modes. Share controls through `components.rs`. Avoid mutable globals, placeholder modules and unrelated refactoring.
+- Keep ZIP separate from Archives. Compare final extensions without regard to ASCII case. Keep filename hints separate from network validation and actual destination handling.
+- Keep UI work event-driven. Future engine work should use a separate module and pass commands and progress events across a clear boundary. Never block the UI on downloads, disk writes or worker completion.
+- Add dependencies only for current functionality. Review features and Windows compatibility, preserve `Cargo.lock` and keep `target/` out of Git. Do not introduce an async runtime, HTTP client or database before the corresponding feature is in scope.
+- **Normal** prioritizes reliable, efficient transfers and low resource usage. **Prism** prioritizes throughput using adaptive segmentation within server limits. Support servers that do not accept ranges.
+
+## Visual system
+
+- Use an original, industrial, monochrome design. All interface colors come from #10100F and #F9F7F0 by blending or opacity. Keep the speed panel predominantly black in both themes.
+- Centralize typography, color, spacing and corner radii in `src/ui/theme.rs`. Use restrained rounded corners, thin rules, flat surfaces, legible sans-serif text and monospace technical labels. Keep dot-matrix artwork original and generated in Rust.
+- Preserve the default 1200 × 750 and minimum 900 × 600 logical window sizes, native window controls, DPI scaling and both themes. Check focus, hover, selection and keyboard behavior.
+
+## Performance
+
+- Avoid busy loops, idle repaint requests, unnecessary threads, large state clones and repeated per-frame calculations. Cache reusable geometry when useful. Keep the decorative waveform static.
+- Measure before claiming performance improvements. State build profile, hardware, workload and measurement method when reporting numbers. Prefer clear code over speculative optimization.
+
+## Verification and project safety
+
+Preserve working functionality. Never silently remove features or overwrite unrelated owner changes. Add focused tests for changes and regressions. For a complete validation pass, run
+
+```powershell
+cargo fmt
+cargo fmt --check
+cargo check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build
+cargo build --release
+git status --short --branch --untracked-files=all
+```
+
+Fix warnings at their source. Never fabricate test results. Distinguish passed checks, failed checks and checks that could not run. For UI changes, launch the release app when possible and verify themes, categories, modes, search, dialog controls, resizing and shutdown. Confirm layouts at the minimum and default sizes. Preserve TLS verification when resolving dependencies.
+
+Keep the existing repository and branch unless instructed otherwise. Do not commit, push, publish, create a remote or select a software license without explicit owner authorization.

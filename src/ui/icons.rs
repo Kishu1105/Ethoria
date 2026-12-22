@@ -1,0 +1,222 @@
+use eframe::egui::{Color32, IconData, Painter, Pos2, Rect, Stroke, StrokeKind, vec2};
+
+use super::theme::{BLACK, WHITE};
+
+// The same seven-column mark is used in the sidebar and the native window icon.
+const MARK: [&str; 9] = [
+    "...#...", "...#...", "...#...", "#..#..#", ".#.#.#.", "..###..", "...#...", ".......",
+    "#######",
+];
+
+fn dots() -> impl Iterator<Item = (i32, i32)> {
+    MARK.iter().enumerate().flat_map(|(row, line)| {
+        line.bytes().enumerate().filter_map(move |(column, cell)| {
+            (cell == b'#').then_some((column as i32 - 3, row as i32 - 4))
+        })
+    })
+}
+
+pub fn logo(p: &Painter, center: Pos2, spacing: f32, color: Color32) {
+    for (x, y) in dots() {
+        p.circle_filled(
+            center + vec2(x as f32, y as f32) * spacing,
+            spacing * 0.395,
+            color,
+        );
+    }
+}
+
+pub fn window_icon() -> IconData {
+    const SIDE: i32 = 64;
+    let mut rgba = BLACK.to_array().repeat((SIDE * SIDE) as usize);
+    for (col, row) in dots() {
+        for y in -2..=2 {
+            for x in -2..=2 {
+                if x * x + y * y <= 5 {
+                    let i = ((32 + 6 * row + y) * SIDE + 32 + 6 * col + x) as usize * 4;
+                    rgba[i..i + 4].copy_from_slice(&WHITE.to_array());
+                }
+            }
+        }
+    }
+    IconData {
+        rgba,
+        width: SIDE as u32,
+        height: SIDE as u32,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Icon {
+    Grid,
+    Download,
+    Pause,
+    Check,
+    Box,
+    Archive,
+    Zip,
+    Video,
+    Document,
+    Sun,
+    Moon,
+    Search,
+    Plus,
+    Close,
+    Folder,
+    Normal,
+    Prism,
+}
+
+impl Icon {
+    /// Stroke icons share a 20-point grid with the origin at the center.
+    pub fn paint(self, p: &Painter, center: Pos2, color: Color32) {
+        let stroke = Stroke::new(1.5, color);
+        let pt = |x: f32, y: f32| center + vec2(x, y);
+        let line = |x, y, u, v| {
+            p.line_segment([pt(x, y), pt(u, v)], stroke);
+        };
+        let path = |points: &[(f32, f32)]| {
+            for pair in points.windows(2) {
+                let [(x, y), (u, v)] = [pair[0], pair[1]];
+                line(x, y, u, v);
+            }
+        };
+        let outline = |x, y, w, h, radius: u8| {
+            p.rect_stroke(
+                Rect::from_min_size(pt(x, y), vec2(w, h)),
+                radius,
+                stroke,
+                StrokeKind::Middle,
+            );
+        };
+        match self {
+            Self::Grid => {
+                for x in [-7.0, 1.5] {
+                    for y in [-7.0, 1.5] {
+                        outline(x, y, 5.5, 5.5, 1);
+                    }
+                }
+            }
+            Self::Download => {
+                line(0., -7., 0., 3.);
+                path(&[(-4., -1.), (0., 3.), (4., -1.)]);
+                line(-6., 7., 6., 7.);
+            }
+            Self::Pause | Self::Check => {
+                p.circle_stroke(center, 7.5, stroke);
+                if matches!(self, Self::Pause) {
+                    line(-2., -2.5, -2., 2.5);
+                    line(2., -2.5, 2., 2.5);
+                } else {
+                    path(&[(-3.5, 0.), (-1., 2.6), (3.5, -2.5)]);
+                }
+            }
+            Self::Box => {
+                path(&[
+                    (0., -8.),
+                    (7., -4.),
+                    (7., 4.),
+                    (0., 8.),
+                    (-7., 4.),
+                    (-7., -4.),
+                    (0., -8.),
+                ]);
+                path(&[(-7., -4.), (0., 0.), (7., -4.)]);
+                line(0., 0., 0., 8.);
+            }
+            Self::Archive => {
+                outline(-8., -7., 16., 4., 1);
+                path(&[(-6.5, -3.), (-6.5, 6.), (6.5, 6.), (6.5, -3.)]);
+                line(-2., 0.5, 2., 0.5);
+            }
+            Self::Zip | Self::Document => {
+                path(&[
+                    (-6., -7.5),
+                    (2., -7.5),
+                    (6., -3.5),
+                    (6., 7.5),
+                    (-6., 7.5),
+                    (-6., -7.5),
+                ]);
+                path(&[(2., -7.5), (2., -3.5), (6., -3.5)]);
+                if matches!(self, Self::Zip) {
+                    for (i, x) in [-2., -0.5, -2., -0.5].into_iter().enumerate() {
+                        let y = -5.5 + 2.0 * i as f32;
+                        line(x, y, x + 1., y);
+                    }
+                    outline(-2., 2.5, 2.5, 2., 1);
+                } else {
+                    line(-3., 0., 3., 0.);
+                    line(-3., 3.5, 1., 3.5);
+                }
+            }
+            Self::Video => {
+                outline(-8., -6., 16., 12., 2);
+                path(&[(-1.5, -2.5), (2.5, 0.), (-1.5, 2.5), (-1.5, -2.5)]);
+            }
+            Self::Sun => {
+                p.circle_stroke(center, 3.7, stroke);
+                for dir in [
+                    vec2(1., 0.),
+                    vec2(0., 1.),
+                    vec2(0.707, 0.707),
+                    vec2(0.707, -0.707),
+                ] {
+                    for sign in [-1., 1.] {
+                        p.line_segment(
+                            [center + dir * sign * 6., center + dir * sign * 8.],
+                            stroke,
+                        );
+                    }
+                }
+            }
+            Self::Moon => {
+                for points in [
+                    [pt(-2., -7.), pt(-5., 1.), pt(2., 4.), pt(7., 2.)],
+                    [pt(7., 2.), pt(4., 11.), pt(-7., 8.), pt(-7., 0.)],
+                    [pt(-7., 0.), pt(-7., -3.), pt(-5., -6.), pt(-2., -7.)],
+                ] {
+                    p.add(eframe::egui::epaint::CubicBezierShape::from_points_stroke(
+                        points,
+                        false,
+                        Color32::TRANSPARENT,
+                        stroke,
+                    ));
+                }
+            }
+            Self::Search => {
+                p.circle_stroke(pt(-1.5, -1.5), 5.9, stroke);
+                line(3., 3., 7.5, 7.5);
+            }
+            Self::Plus => {
+                line(-6., 0., 6., 0.);
+                line(0., -6., 0., 6.);
+            }
+            Self::Close => {
+                line(-4.5, -4.5, 4.5, 4.5);
+                line(4.5, -4.5, -4.5, 4.5);
+            }
+            Self::Folder => {
+                path(&[
+                    (-8., -5.5),
+                    (-2., -5.5),
+                    (0., -3.5),
+                    (8., -3.5),
+                    (8., 6.),
+                    (-8., 6.),
+                    (-8., -5.5),
+                ]);
+                line(-8., -1., 8., -1.);
+            }
+            Self::Normal => {
+                for (x, y) in [(-5., 2.), (-1.5, -2.), (2., -5.), (5.5, 0.)] {
+                    line(x, y, x, 5.);
+                }
+            }
+            Self::Prism => {
+                path(&[(0., -7.), (7., 5.5), (-7., 5.5), (0., -7.)]);
+                path(&[(-3.5, -1.), (3.5, -1.), (0., 5.), (-3.5, -1.)]);
+            }
+        }
+    }
+}

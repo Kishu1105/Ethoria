@@ -2,9 +2,9 @@
 
 Ethoria is a native download manager in development for Windows 10 and 11 on x64. It uses Rust 2024 and egui through eframe. The goal is reliable downloads with a responsive interface and low idle resource use.
 
-## Version 0.1.0 · Phase 3C
+## Version 0.1.0 · Phase 4A
 
-Ethoria downloads one direct HTTP or HTTPS file at a time in **Normal** mode. The first launch uses dark theme and Normal mode. Ethoria restores history, theme, mode, destination and window placement on subsequent launches.
+Ethoria downloads one direct HTTP or HTTPS file at a time in **Normal** mode. The first launch uses dark theme and Normal mode. Ethoria restores history, the waiting queue, theme, mode, destination and window placement on subsequent launches.
 
 ### Download a file
 
@@ -25,6 +25,18 @@ Ethoria downloads one direct HTTP or HTTPS file at a time in **Normal** mode. Th
 Click the folder icon on a completed row to open its directory. Ethoria never launches the downloaded file. Removing a completed row keeps the file on disk. Hover over a name for its full path.
 
 Use **Ctrl+F** to search filenames without regard to case and **Esc** to close search or dismiss the draft. Search combines with the selected category. ZIP is separate from Archives. Unrecognized extensions remain under **All Downloads**. **Paused** shows retained downloads. Switch themes at the bottom of the sidebar.
+
+### Manage the queue
+
+1. Open **New Download**. **Start Download** starts a single file when the queue is enabled and idle. Choose **Add to Queue** to save it for later. While a transfer is active, adding a file places it behind the other waiting files.
+2. For a batch, select **Multiple URLs** and paste one HTTP or HTTPS link per line. Blank lines are ignored. Check the valid count and correct the indicated invalid or duplicate lines before submitting. Each link shares the selected folder and uses Normal mode. Ethoria determines the final filename when each transfer starts.
+3. Select **Queued** in the sidebar to see the waiting order. **Actions** lets you move a file up, down, to the top or to the bottom, or remove its queue record. The positions are global even when search hides other files. **Start Next** prioritizes a file without interrupting the active one. An explicitly paused queue stays paused until resumed.
+4. Choose **Start Queue** or **Resume Queue** to process waiting files in order. After restarting Ethoria, saved files wait for your instruction. A new idle queue created with **Add to Queue** also waits.
+5. **Pause Queue** prevents the next transfer from starting. The current transfer continues. **Pause both** also pauses the current file when safe resumption is supported. Manually paused and interrupted files need a separate **Resume**.
+
+Only one transfer can run. A network retry holds its slot. Completing, cancelling, saving a manual pause or reaching a permanent HTTP failure frees the slot after cleanup and the history update. Exhausted retries or a destination problem can pause the queue. Fix the problem and choose **Resume Queue**. The affected file keeps its own retry or recovery action.
+
+Waiting entries have no download buffer, network request or partial file. Removing one changes the database only. Schema version 3 adds queue order and processing preferences to the existing SQLite database. URLs and destinations stay in the Windows-protected download records. Opening an older database upgrades it in place. Earlier versions of Ethoria cannot read the upgraded schema.
 
 ### Recover an interrupted file
 
@@ -90,6 +102,8 @@ Set the process environment variable `ETHORIA_BENCH_DIR` to an existing scratch 
 | `src/app.rs` | Session state, dialog drafts and eframe entry points |
 | `src/folders.rs` | Background Windows folder lookup, selection and Explorer actions |
 | `src/download/mod.rs` | Session records, identifiers, status and user commands |
+| `src/queue/mod.rs`, `src/download/scheduling.rs` | Waiting IDs, order, batch validation, scheduling and handoff to the worker |
+| `src/queue/tests.rs` | Queue behavior, scale, forced exit and five-file cross-process tests |
 | `src/download/engine.rs`, `client.rs` | Worker, cancellation, HTTP policy and error translation |
 | `src/download/engine/transfer.rs`, `retry.rs` | Checkpoints, finalization, retry limits and server delays |
 | `src/download/recovery_tests.rs` | Isolated process termination, network loss, storage recovery and integrity tests |
@@ -108,6 +122,6 @@ Set the process environment variable `ETHORIA_BENCH_DIR` to an existing scratch 
 
 ## Planned work
 
-The library currently permits one active attempt. Future scheduling can track multiple attempts by record ID while retaining separate progress and cancellation channels. Scheduling, bandwidth controls, browser integration and adaptive Prism segmentation remain future work.
+Configurable concurrent transfers, bandwidth controls, time-based scheduling, browser integration and adaptive Prism segmentation remain future work.
 
 No software license has been selected.

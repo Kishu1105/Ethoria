@@ -11,6 +11,7 @@ pub fn category_icon(category: Category) -> Icon {
     match category {
         Category::All => Icon::Grid,
         Category::Active => Icon::Download,
+        Category::Queued => Icon::Queue,
         Category::Paused => Icon::Pause,
         Category::Completed => Icon::Check,
         Category::Software => Icon::Box,
@@ -43,7 +44,7 @@ pub fn show(ui: &Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
 
     let counts = state.counts();
     let mut y = bounds.top() + 102.;
-    let pitch = ((bottom - y - 104.) / 9.).min(43.);
+    let pitch = ((bottom - y - 90.) / 10.).min(38.);
     for (title, items) in [
         ("LIBRARY", Category::LIBRARY.as_slice()),
         ("FILE TYPES", Category::FILE_TYPES.as_slice()),
@@ -76,6 +77,7 @@ pub fn show(ui: &Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
             let count = match category {
                 Category::All => Some(counts.total),
                 Category::Active => Some(counts.active),
+                Category::Queued => Some(state.library.schedule.len()),
                 Category::Paused => Some(counts.paused),
                 Category::Completed => Some(counts.completed),
                 _ => None,

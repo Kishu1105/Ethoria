@@ -20,6 +20,12 @@ pub struct Counts {
     pub total: usize,
 }
 
+#[derive(Default)]
+pub struct MultiInput {
+    pub text: String,
+    pub parsed: crate::queue::Batch,
+}
+
 pub struct Draft {
     pub url: String,
     pub mode: DownloadMode,
@@ -79,6 +85,7 @@ pub struct AppState {
     pub mode: DownloadMode,
     pub search: Option<String>,
     pub draft: Option<Draft>,
+    pub multiple: Option<MultiInput>,
     pub library: Library,
     pub destination: Option<PathBuf>,
     pub exit: Exit,
@@ -99,6 +106,7 @@ impl Default for AppState {
             mode: DownloadMode::default(),
             search: None,
             draft: None,
+            multiple: None,
             library: Library::default(),
             destination: None,
             exit: Exit::Open,
@@ -114,6 +122,7 @@ impl Default for AppState {
 }
 impl AppState {
     pub fn new_download(&mut self) {
+        self.multiple = None;
         self.folder_error = None;
         self.draft = Some(Draft {
             url: String::new(),
@@ -212,12 +221,15 @@ impl AppState {
     }
     pub(crate) fn update(&mut self, ctx: &egui::Context) {
         self.poll_folder();
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        self.library
+            .set_closing(closing || !matches!(self.exit, Exit::Open));
         self.library.poll();
         if self.library.journal.is_some() {
             if matches!(self.exit, Exit::Force) {
                 return;
             }
-            let closing = ctx.input(|i| i.viewport().close_requested());
+
             if closing {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 if matches!(self.exit, Exit::Open) {

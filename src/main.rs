@@ -5,6 +5,7 @@ mod download;
 mod folders;
 mod models;
 mod persistence;
+mod queue;
 mod ui;
 mod window;
 

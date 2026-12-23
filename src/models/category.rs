@@ -3,6 +3,7 @@ pub enum Category {
     #[default]
     All,
     Active,
+    Queued,
     Paused,
     Completed,
     Software,
@@ -13,7 +14,13 @@ pub enum Category {
 }
 
 impl Category {
-    pub const LIBRARY: [Self; 4] = [Self::All, Self::Active, Self::Paused, Self::Completed];
+    pub const LIBRARY: [Self; 5] = [
+        Self::All,
+        Self::Active,
+        Self::Queued,
+        Self::Paused,
+        Self::Completed,
+    ];
     pub const FILE_TYPES: [Self; 5] = [
         Self::Software,
         Self::Archives,
@@ -26,6 +33,7 @@ impl Category {
         match self {
             Self::All => "All Downloads",
             Self::Active => "Active",
+            Self::Queued => "Queued",
             Self::Paused => "Paused",
             Self::Completed => "Completed",
             Self::Software => "Software",

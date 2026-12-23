@@ -15,6 +15,7 @@ fn sample(dir: &Path, id: u64, status: Status) -> Record {
             .unwrap(),
         },
         current: Snapshot {
+            hold_queue: false,
             persistent: true,
             source: None,
             not_before: 0,
@@ -180,4 +181,149 @@ fn thousand_row_history_is_paged() {
         now.elapsed(),
         fs::metadata(root.join("ethoria.db")).unwrap().len()
     );
+}
+
+fn queued(root: &Path, id: u64) -> Record {
+    let mut record = sample(root, id, Status::Queued);
+    record.current.progress = Progress::default();
+    record
+}
+
+#[test]
+fn migrates_v2_copy_preserving_history_and_preferences() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut old = Database::open(root).unwrap();
+    let prefs = Preferences {
+        light: true,
+        prism: true,
+        destination: Some(root.to_owned()),
+        ..Default::default()
+    };
+    old.preferences(&prefs).unwrap();
+    old.save(&sample(root, 7, Status::Cancelled)).unwrap();
+    old.save(&sample(root, 8, Status::Connecting)).unwrap();
+    drop(old);
+    let path = root.join("ethoria.db");
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch("DROP TABLE queue_items; DROP TABLE queue_control; PRAGMA user_version=2;")
+        .unwrap();
+    let blobs = |c: &Connection| {
+        c.prepare("SELECT protected FROM downloads ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let original = blobs(&c);
+    drop(c);
+    let copy = root.join("copy");
+    fs::create_dir(&copy).unwrap();
+    let copy_path = copy.join("ethoria.db");
+    fs::copy(&path, &copy_path).unwrap();
+    let mut db = Database::open(&copy).unwrap();
+    assert_eq!(db.boot().unwrap().0, 8);
+    assert!(db.boot().unwrap().1 == prefs);
+    let p = page(&db);
+    assert_eq!(p.records[0].current.status, Status::Interrupted);
+    assert_eq!(p.records[1].current.status, Status::Cancelled);
+    let c = Connection::open(&copy_path).unwrap();
+    assert_eq!(blobs(&c), original);
+    assert_eq!(
+        c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    db.queue_edit(&crate::queue::Edit::Add(
+        vec![queued(root, 9)].into(),
+        false,
+    ))
+    .unwrap();
+    assert_eq!(page(&db).records.len(), 3);
+    assert_eq!(
+        Connection::open(path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn atomic_queue_updates_and_unreadable_queued_metadata() {
+    use crate::queue::Edit;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut db = Database::open(root).unwrap();
+    let c = Connection::open(root.join("ethoria.db")).unwrap();
+    let batch = Edit::Add(
+        (1..=3)
+            .map(|id| queued(root, id))
+            .collect::<Vec<_>>()
+            .into(),
+        true,
+    );
+    c.execute_batch("CREATE TRIGGER reject_batch BEFORE INSERT ON queue_items WHEN new.id=2 BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+    assert!(db.queue_edit(&batch).is_err());
+    assert!(page(&db).records.is_empty());
+    assert_eq!(page(&db).queue_paused, Some(false));
+    c.execute_batch("DROP TRIGGER reject_batch").unwrap();
+    db.queue_edit(&batch).unwrap();
+    assert!(
+        db.queue_edit(&Edit::Order(vec![3, 999, 1].into(), false))
+            .is_err()
+    );
+    let restored = page(&db);
+    assert_eq!(restored.queue_paused, Some(true));
+    assert_eq!(
+        restored.records.iter().map(|r| r.id).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    c.execute_batch("UPDATE downloads SET protected=X'1234' WHERE id=1")
+        .unwrap();
+    assert_eq!(page(&db).records[0].current.status, Status::Locked);
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM downloads WHERE mode='Normal' AND created>0 AND state='queued'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        3
+    );
+    db.queue_edit(&Edit::Remove(2)).unwrap();
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM queue_items", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn queued_ids_are_not_duplicated_when_older_history_is_paged() {
+    use crate::queue::Edit;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut db = Database::open(root).unwrap();
+    db.queue_edit(&Edit::Add(vec![queued(root, 1)].into(), false))
+        .unwrap();
+    for id in 2..=76 {
+        db.save(&sample(root, id, Status::Cancelled)).unwrap();
+    }
+    drop(db);
+    let mut db = Database::open(root).unwrap();
+    let first = page(&db);
+    assert_eq!(first.records.len(), 65);
+    assert_eq!(first.remaining.total, 11);
+    assert_eq!(first.records.last().unwrap().id, 1);
+    db.save(&sample(root, 1, Status::Connecting)).unwrap();
+    db.save(&sample(root, 1, Status::Cancelled)).unwrap();
+    let next = db.page(first.remaining.before).unwrap();
+    assert_eq!(next.records.len(), 11);
+    assert!(!next.records.iter().any(|r| r.id == 1));
+    drop(db);
+    let db = Database::open(root).unwrap();
+    assert_eq!(page(&db).remaining.total, 12);
 }

@@ -12,10 +12,12 @@ use crate::{
     },
     folders,
     models::Category,
+    queue::{Action, Scheduler},
 };
 use eframe::egui::{Align2, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 
 enum Command {
+    Queue(u64, Action),
     Pause,
     RetryNow,
     Replace(u64),
@@ -60,10 +62,11 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
             .filter(|record| record.matches(state.category, &filter))
             .collect::<Vec<_>>()
     });
+    let queued = state.category == Category::Queued;
     let count = matches.as_ref().map_or(records.len(), Vec::len);
     let mut next = false;
     if count == 0 {
-        if state.library.more() {
+        if !queued && state.library.more() {
             state.library.load_more();
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(40));
@@ -72,7 +75,11 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
         ui.painter().text(
             bounds.center(),
             Align2::CENTER_CENTER,
-            "No matching downloads",
+            if queued && filter.is_empty() {
+                "No queued downloads"
+            } else {
+                "No matching downloads"
+            },
             theme::strong(theme::TITLE),
             colors.muted,
         );
@@ -92,7 +99,13 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
                 let (rect, _) =
                     ui.allocate_exact_size(vec2(ui.available_width(), 82.), Sense::hover());
                 let row_ui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(record.id));
-                if let Some(action) = row(&row_ui, rect.shrink2(vec2(6., 0.)), record, colors) {
+                if let Some(action) = row(
+                    &row_ui,
+                    rect.shrink2(vec2(6., 0.)),
+                    record,
+                    colors,
+                    &state.library.schedule,
+                ) {
                     command = Some(action);
                 }
             }
@@ -112,6 +125,7 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
         Some(Command::Again(id)) => {
             if let Some(r) = records.iter().find(|r| r.id == id) {
                 let known = r.current.status != Status::Locked;
+                state.multiple = None;
                 state.draft = Some(crate::app::Draft {
                     url: if known {
                         r.request.url.to_string()
@@ -127,6 +141,11 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
                         state.destination.clone()
                     },
                 });
+            }
+        }
+        Some(Command::Queue(id, action)) => {
+            if !state.library.queue_action(id, action) {
+                state.folder_error = Some("Queue busy or changed. Check its order and try again.");
             }
         }
         Some(Command::RetryNow) => state.library.retry_now(),
@@ -169,7 +188,7 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
             state.folder_action(folders::Action::Explore(path), ui.ctx())
         }
         None => {
-            if next && state.library.more() && !state.library.saving() {
+            if next && !queued && state.library.more() && !state.library.saving() {
                 state.library.load_more();
                 ui.ctx().request_repaint()
             }
@@ -179,7 +198,13 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
     ui.ctx().request_repaint();
 }
 
-fn row(ui: &Ui, rect: Rect, record: &Record, colors: Palette) -> Option<Command> {
+fn row(
+    ui: &Ui,
+    rect: Rect,
+    record: &Record,
+    colors: Palette,
+    schedule: &Scheduler,
+) -> Option<Command> {
     let current = &record.current;
     let stats = current.progress;
     let p = ui.painter();
@@ -219,6 +244,63 @@ fn row(ui: &Ui, rect: Rect, record: &Record, colors: Palette) -> Option<Command>
         colors.text,
         &format!("{}\nNormal mode", path.display()),
     );
+
+    if current.status == Status::Queued {
+        let position = schedule.position(record.id)?;
+        let mut detail = format!("Queued   ·   {position} of {}", schedule.len());
+        if let Some(bytes) = stats.total {
+            detail.push_str(&format!("   ·   {}", size(bytes)))
+        }
+        p.text(
+            pos2(left, top + 52.),
+            Align2::LEFT_CENTER,
+            detail,
+            theme::SMALL,
+            colors.secondary,
+        );
+        let rect = Rect::from_center_size(pos2(right - 51., top + 41.), vec2(102., 34.));
+        let response = components::button(ui, rect, "Queue actions", colors);
+        p.rect_filled(
+            rect,
+            theme::RADIUS,
+            if response.hovered() {
+                colors.selected
+            } else {
+                colors.hover
+            },
+        );
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Actions  ···",
+            theme::BODY,
+            colors.text,
+        );
+        let mut selected = None;
+        eframe::egui::Popup::menu(&response).show(|ui| {
+            ui.set_min_width(166.);
+            for (label, action, enabled) in [
+                ("Start Next", Action::Next, true),
+                ("Move Up", Action::Up, position > 1),
+                ("Move Down", Action::Down, position < schedule.len()),
+                ("Move to Top", Action::Top, position > 1),
+                ("Move to Bottom", Action::Bottom, position < schedule.len()),
+                ("Remove from Queue", Action::Remove, true),
+            ] {
+                if action == Action::Remove {
+                    ui.separator();
+                }
+                if ui
+                    .add_enabled(enabled, eframe::egui::Button::new(label))
+                    .clicked()
+                {
+                    selected = Some(Command::Queue(record.id, action));
+                    ui.close();
+                }
+            }
+        });
+        return selected;
+    }
 
     let action = Rect::from_center_size(pos2(right - 43., top + 41.), vec2(86., 34.));
     let mut command = None;

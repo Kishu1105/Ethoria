@@ -16,6 +16,7 @@ struct Dashboard {
     close_requested: bool,
     close_sent: bool,
     labels: Vec<String>,
+    text_boxes: Vec<(String, Rect)>,
     minimum_size: bool,
 }
 
@@ -56,6 +57,17 @@ impl Dashboard {
             .commands
             .iter()
             .any(|c| matches!(c, eframe::egui::ViewportCommand::Close));
+        self.text_boxes = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                eframe::egui::Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    Rect::from_min_size(t.pos, t.galley.size()),
+                )),
+                _ => None,
+            })
+            .collect();
         self.labels = output
             .shapes
             .iter()
@@ -90,6 +102,7 @@ fn sidebar_selects_distinct_library_and_file_type_filters() {
     let mut app = Dashboard::new();
     for (y, expected) in [
         (185., Category::Active),
+        (216., Category::Queued),
         (452., Category::Zip),
         (409., Category::Archives),
         (142., Category::All),
@@ -263,7 +276,7 @@ fn paused_row_counts_idle_filter_remove_warning_and_shutdown() {
         (counts.active, counts.paused, counts.completed, counts.total),
         (0, 1, 0, 1)
     );
-    app.click(pos2(90., 228.));
+    app.click(pos2(90., 254.));
     assert_eq!(app.state.category, Category::Paused);
     for _ in 0..6 {
         app.frame(vec![]);
@@ -395,4 +408,241 @@ fn retry_wait_and_review_saved_at_minimum_and_default_size() {
     while !app.close_sent {
         step(&mut app)
     }
+}
+
+impl Dashboard {
+    fn click_text(&mut self, label: &str) {
+        let rect = self
+            .text_boxes
+            .iter()
+            .find(|(s, _)| s == label)
+            .unwrap_or_else(|| panic!("Missing {label} in {:?}", self.labels))
+            .1;
+        self.click(rect.center());
+    }
+}
+
+#[test]
+fn queue_batch_menu_search_and_minimum_window_status() {
+    use crate::queue::Processing;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Dashboard::new();
+    app.state.destination = Some(dir.path().to_owned());
+    app.minimum_size = true;
+    app.frame(vec![]);
+    app.click(pos2(790., 49.));
+    app.frame(vec![]);
+    app.click_text("Multiple URLs");
+    app.frame(vec![Event::Paste(" https://example.org/first.zip \n\nhttps://example.org/SECOND.7z\nhttps://example.org/third.zip".into())]);
+    app.frame(vec![]);
+    assert_eq!(app.state.multiple.as_ref().unwrap().parsed.urls.len(), 3);
+    app.click_text("Add to Queue");
+    app.frame(vec![]);
+    assert_eq!(app.state.category, Category::Queued);
+    assert_eq!(app.state.library.schedule.len(), 3);
+    assert_eq!(app.state.library.schedule.processing, Processing::Ready);
+    assert!(app.labels.iter().any(|s| s == "Start Queue"));
+    assert!(app.labels.iter().any(|s| s.contains("1 of 3")));
+    assert!(
+        !app.labels
+            .iter()
+            .any(|s| s.contains("0 B/s") || s.contains("ETA"))
+    );
+    assert!(
+        app.text_boxes
+            .iter()
+            .any(|(s, r)| s == "Total" && r.top() > 550. && r.bottom() <= 600.)
+    );
+    assert!(
+        app.text_boxes
+            .iter()
+            .any(|(s, r)| s == "Documents" && r.bottom() < 540.)
+    );
+    app.click_text("Actions  ···");
+    app.frame(vec![]);
+    app.click_text("Move to Bottom");
+    app.frame(vec![]);
+    assert_eq!(app.state.library.schedule.position(1), Some(3));
+    app.state.search = Some("FiRsT".into());
+    app.frame(vec![]);
+    assert!(app.labels.iter().any(|s| s.contains("3 of 3")));
+    assert!(!app.labels.iter().any(|s| s.contains("SECOND.7z")));
+    app.click_text("Actions  ···");
+    app.frame(vec![]);
+    app.click_text("Move Up");
+    assert_eq!(app.state.library.schedule.position(1), Some(2));
+    app.state.search = None;
+    app.frame(vec![]);
+    app.click_text("Light");
+    assert_eq!(app.state.theme, eframe::egui::Theme::Light);
+    app.minimum_size = false;
+    app.frame(vec![]);
+    app.click_text("Dark");
+    assert_eq!(app.state.theme, eframe::egui::Theme::Dark);
+    app.click_text("Actions  ···");
+    app.frame(vec![]);
+    app.click_text("Remove from Queue");
+    assert_eq!(app.state.library.schedule.len(), 2);
+    assert!(!app.state.library.active());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn invalid_multiline_draft_cannot_submit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Dashboard::new();
+    app.state.destination = Some(dir.path().to_owned());
+    app.click(pos2(1080., 49.));
+    app.frame(vec![]);
+    app.click_text("Multiple URLs");
+    app.frame(vec![Event::Paste(
+        "https://example.org/valid.zip\nfile:///bad\nhttps://example.org/valid.zip".into(),
+    )]);
+    app.frame(vec![]);
+    assert!(
+        app.labels
+            .iter()
+            .any(|s| s.contains("1 valid") && s.contains("2 issues"))
+    );
+    assert!(app.labels.iter().any(|s| s.contains("Line 2")));
+    app.click_text("Start Queue");
+    assert!(!app.state.library.active());
+    assert!(app.state.library.records().is_empty());
+    assert!(app.state.draft.is_some());
+}
+
+#[test]
+fn enqueue_during_transfer_and_pause_and_exit_preserves_waiting_row() {
+    use crate::{
+        download::{Library, Request, Status},
+        persistence::Journal,
+    };
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+        time::Instant,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("history");
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = server.local_addr().unwrap();
+    let (release, wait) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        let (mut s, _) = server.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        for line in BufReader::new(&s).lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        s.write_all(b"HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: \"unchanged\"\r\nContent-Length: 50\r\n\r\nslow").unwrap();
+        wait.recv_timeout(Duration::from_secs(15)).unwrap();
+        server.set_nonblocking(true).unwrap();
+        assert!(matches!(server.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+    });
+    let (j, id) = Journal::start(database.clone()).unwrap();
+    let mut app = Dashboard::new();
+    app.state.library = Library::restore(j, id);
+    app.state.destination = Some(dir.path().into());
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let step = |app: &mut Dashboard| {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(12));
+        app.frame(vec![]);
+    };
+    while app.state.library.saving() {
+        step(&mut app)
+    }
+    assert!(app.state.library.start(Request {
+        url: format!("http://{host}/first.zip").parse().unwrap(),
+        folder: dir.path().into(),
+        edited: None
+    }));
+    while !app.state.library.can_pause_exit() {
+        step(&mut app)
+    }
+    app.click(pos2(1090., 49.));
+    app.frame(vec![Event::Paste(format!("http://{host}/second.zip"))]);
+    app.click_text("Add to Queue");
+    step(&mut app);
+    assert_eq!(app.state.category, Category::Queued);
+    assert!(app.state.library.active());
+    assert_eq!(app.state.library.schedule.len(), 1);
+    assert!(app.labels.iter().any(|s| s == "Pause both"));
+    app.click_text("Pause Queue");
+    assert!(app.state.library.active());
+    assert!(!app.state.library.schedule.running());
+    app.click_text("Resume Queue");
+    assert!(app.state.library.schedule.running());
+    app.close_requested = true;
+    step(&mut app);
+    step(&mut app);
+    app.click_text("Pause and exit");
+    while !app.close_sent {
+        step(&mut app)
+    }
+    drop(app);
+    while !std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(database.join("session.lock"))
+        .is_ok_and(|f| f.try_lock().is_ok())
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (j, id) = Journal::start(database).unwrap();
+    let mut app = Dashboard::new();
+    app.state.library = Library::restore(j, id);
+    while app.state.library.saving() {
+        step(&mut app)
+    }
+    assert_eq!(app.state.counts().paused, 1);
+    assert_eq!(app.state.library.schedule.len(), 1);
+    assert!(!app.state.library.active());
+    assert!(!app.state.library.schedule.running());
+    assert!(
+        app.state
+            .library
+            .records()
+            .iter()
+            .any(|r| r.id == 2 && r.current.status == Status::Queued)
+    );
+    assert!(!dir.path().join("second.zip.part").exists());
+    release.send(()).unwrap();
+    worker.join().unwrap();
+    app.close_requested = true;
+    while !app.close_sent {
+        step(&mut app)
+    }
+}
+
+#[test]
+fn thousand_queued_rows_render_only_visible_items_and_idle() {
+    use crate::download::Request;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Dashboard::new();
+    let files = (0..1000)
+        .map(|i| Request {
+            url: format!("http://127.0.0.1:1/{i}.zip").parse().unwrap(),
+            edited: None,
+            folder: dir.path().into(),
+        })
+        .collect();
+    app.state.library.enqueue(files, false).unwrap();
+    app.state.category = Category::Queued;
+    // Allow the scroll bar's initial appearance animation to settle.
+    assert!((0..30).any(|_| app.frame(vec![]) == Duration::MAX));
+    let start = std::time::Instant::now();
+    for _ in 0..25 {
+        assert_eq!(app.frame(vec![]), Duration::MAX)
+    }
+    println!(
+        "1000 queued rows, 25 headless frames in {:?}",
+        start.elapsed()
+    );
+    let visible = app.labels.iter().filter(|s| s.contains("of 1000")).count();
+    assert!((1..=8).contains(&visible));
+    assert!(!app.state.library.active());
 }

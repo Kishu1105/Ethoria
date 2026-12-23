@@ -25,6 +25,7 @@ struct Job {
 }
 
 pub struct Attempt {
+    generation: u64,
     pub wake: std::sync::Arc<tokio::sync::Notify>,
     pub id: u64,
     updates: watch::Receiver<Snapshot>,
@@ -37,7 +38,10 @@ impl Attempt {
             let _ = stop.send(command);
         }
     }
-    pub fn poll(&mut self, current: &mut Snapshot) -> bool {
+    pub fn poll(&mut self, current: &mut Snapshot, generation: u64) -> bool {
+        if generation != self.generation {
+            return false;
+        }
         let changed = self.updates.has_changed();
         if matches!(changed, Ok(false)) {
             return false;
@@ -80,10 +84,14 @@ impl Cleanup {
 
 #[derive(Default)]
 pub struct Engine {
+    generation: u64,
     queue: Option<mpsc::Sender<Job>>,
     cleanup: Option<mpsc::Sender<Discard>>,
 }
 impl Engine {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
     pub fn discard(&mut self, record: &Record, remove: bool) -> Option<Cleanup> {
         self.ensure_worker()?;
         let id = record.id;
@@ -146,7 +154,9 @@ impl Engine {
             record.current.status = Status::Failed(WORKER_ERROR);
             return None;
         }
+        self.generation = self.generation.wrapping_add(1);
         Some(Attempt {
+            generation: self.generation,
             wake,
             id: record.id,
             updates,
@@ -202,6 +212,7 @@ fn worker(mut queue: mpsc::Receiver<Job>, mut cleanup: mpsc::Receiver<Discard>) 
                 next=queue.recv()=>match next{Some(job)=>job,None=>break},
             };
             let mut snapshot = job.events.borrow().clone();
+            snapshot.hold_queue = false;
             let mut retained = saved.remove(&job.id);
             let resuming = snapshot.status == Status::Resuming;
             if resuming {

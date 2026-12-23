@@ -4,6 +4,7 @@ use crate::{
         PauseReason, Receipt, Record, Request, Snapshot, Status, filename, progress::Progress,
     },
     models::Category,
+    queue::Edit,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ use std::{
 const INVALID: Fault =
     Fault("Invalid history data. The database was preserved. Check a backup before retrying.");
 const PAGE: i64 = 64;
-const SELECT: &str = "SELECT id,name,state,bytes,total,protected FROM downloads WHERE id < ?1 ORDER BY id DESC LIMIT ?2";
+const SELECT: &str = "SELECT id,name,state,bytes,total,protected FROM downloads WHERE id < ?1 AND state <> 'queued' AND id NOT IN restored_queue ORDER BY id DESC LIMIT ?2";
 pub struct Database {
     conn: Connection,
     _owner: File,
@@ -31,6 +32,7 @@ pub struct Remaining {
     pub recoverable: usize,
 }
 pub struct Page {
+    pub queue_paused: Option<bool>,
     pub records: Vec<Record>,
     pub remaining: Remaining,
     pub invalid: bool,
@@ -60,7 +62,7 @@ fn migrate(c: &mut Connection) -> Result<()> {
     c.busy_timeout(Duration::from_millis(600))?;
     c.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")?;
     let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !(0..=2).contains(&version) {
+    if !(0..=3).contains(&version) {
         return Err(Fault(
             "History requires a newer Ethoria version. Your database was left intact.",
         ));
@@ -71,6 +73,13 @@ fn migrate(c: &mut Connection) -> Result<()> {
         })? != 0
     {
         return Err(INVALID);
+    }
+    // Validate the old tables before changing the version of an existing file.
+    if version > 0 {
+        c.prepare("SELECT id,name,category,state,bytes,total,mode,protected,failure,created,updated,completed FROM downloads")?;
+    }
+    if version >= 2 {
+        c.prepare("SELECT id,data FROM preferences")?;
     }
     if version < 2 {
         let tx = c.transaction()?;
@@ -86,11 +95,30 @@ fn migrate(c: &mut Connection) -> Result<()> {
             PRAGMA user_version=1;",
             )?;
         }
-        tx.prepare(SELECT)?;
+
         tx.execute_batch("CREATE TABLE preferences(id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL) STRICT;
             PRAGMA user_version=2;")?;
         tx.commit()?;
     }
+    if version < 3 {
+        let tx = c.transaction()?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS queue_items(
+            id INTEGER PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL CHECK(position>=0)) STRICT;
+            CREATE INDEX IF NOT EXISTS queue_position ON queue_items(position,id);
+            CREATE TABLE IF NOT EXISTS queue_control(
+            id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL CHECK(paused IN (0,1))) STRICT;
+            INSERT OR IGNORE INTO queue_control VALUES(1,0);
+            PRAGMA user_version=3;")?;
+        tx.commit()?;
+    }
+    // Restored waiting rows are loaded once, separately from history pages.
+    // Keep their IDs excluded even if an old queued ID completes this session.
+    c.execute_batch(
+        "PRAGMA foreign_keys=ON;
+        CREATE TEMP TABLE restored_queue(id INTEGER PRIMARY KEY);
+        INSERT INTO restored_queue SELECT id FROM downloads WHERE state='queued';",
+    )?;
     c.prepare(SELECT)?;
     Ok(())
 }
@@ -148,9 +176,68 @@ impl Database {
     pub fn save(&mut self, r: &Record) -> Result<()> {
         self.commit(r)
     }
+    pub fn queue_edit(&mut self, edit: &Edit) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let paused = match edit {
+            Edit::Add(batch, paused) => {
+                let mut next: i64 = tx.query_row(
+                    "SELECT coalesce(max(position),-1) FROM queue_items",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let mut add = tx.prepare("INSERT INTO queue_items(id,position) VALUES(?1,?2)")?;
+                for record in batch.iter() {
+                    next = next.checked_add(1).ok_or(INVALID)?;
+                    Self::write(&tx, record)?;
+                    add.execute(params![integer(record.id)?, next])?;
+                }
+                Some(*paused)
+            }
+            Edit::Order(ids, paused) => {
+                let mut update = tx.prepare("UPDATE queue_items SET position=?1 WHERE id=?2")?;
+                for (i, &id) in ids.iter().enumerate() {
+                    if update.execute(params![i as i64, integer(id)?])? != 1 {
+                        return Err(INVALID);
+                    }
+                }
+                Some(*paused)
+            }
+            Edit::Remove(id) => {
+                if tx.execute(
+                    "DELETE FROM downloads WHERE id=?1 AND state='queued'",
+                    [integer(*id)?],
+                )? != 1
+                {
+                    return Err(INVALID);
+                }
+                None
+            }
+            Edit::Pause(value) => Some(*value),
+        };
+        if let Some(value) = paused {
+            tx.execute("UPDATE queue_control SET paused=?1 WHERE id=1", [value])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
     fn commit(&self, r: &Record) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        Self::write(&tx, r)?;
+        // The transfer worker commits Connecting before the first GET.
+        // Queue removal and its interrupted recovery record are indivisible.
+        if !matches!(
+            r.current.status,
+            Status::Queued | Status::Downloading | Status::Waiting(..) | Status::Finalizing
+        ) {
+            tx.execute("DELETE FROM queue_items WHERE id=?1", [integer(r.id)?])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    fn write(tx: &rusqlite::Transaction<'_>, r: &Record) -> Result<()> {
         let snap = &r.current;
         let (state, failure) = match snap.status {
+            Status::Queued => ("queued", None),
             Status::Completed => ("completed", None),
             Status::Failed(msg) => ("failed", Some(msg)),
             Status::Cancelled => ("cancelled", None),
@@ -199,13 +286,11 @@ impl Database {
         };
         let blob = protection::protect(&serde_json::to_vec(&details).map_err(|_| INVALID)?)?;
         let category = Category::from_filename(&snap.name).map_or("Other", Category::label);
-        let tx = self.conn.unchecked_transaction()?;
         tx.execute("INSERT INTO downloads(id,name,category,state,bytes,total,mode,protected,failure,created,updated,completed)
             VALUES(?1,?2,?3,?4,?5,?6,'Normal',?7,?8,unixepoch(),unixepoch(),CASE WHEN ?4='completed' THEN unixepoch() END)
             ON CONFLICT(id) DO UPDATE SET name=excluded.name, category=excluded.category,state=excluded.state,bytes=excluded.bytes,
             total=excluded.total,protected=excluded.protected,failure=excluded.failure,updated=excluded.updated,completed=excluded.completed",
             params![integer(r.id)?,snap.name,category,state,integer(details.bytes)?,details.total.map(integer).transpose()?,blob,failure])?;
-        tx.commit()?;
         Ok(())
     }
     pub fn delete(&self, id: u64) -> Result<()> {
@@ -254,7 +339,7 @@ impl Database {
         }
         let remaining = self.conn.query_row(
             "SELECT count(*),count(*) FILTER(WHERE state='completed'),
-                count(*) FILTER(WHERE state IN ('paused','restart','deferred','streaming','publishing','waiting')),count(*) FILTER(WHERE state IN ('streaming','publishing','waiting')) FROM downloads WHERE id<?1",
+                count(*) FILTER(WHERE state IN ('paused','restart','deferred','streaming','publishing','waiting')),count(*) FILTER(WHERE state IN ('streaming','publishing','waiting')) FROM downloads WHERE id<?1 AND state<>'queued' AND id NOT IN restored_queue",
             [integer(cursor)?],
             |r| {
                 Ok(Remaining {
@@ -266,7 +351,38 @@ impl Database {
                 })
             },
         )?;
+        let queue_paused = if before == i64::MAX as u64 {
+            let paused: bool =
+                self.conn
+                    .query_row("SELECT paused FROM queue_control WHERE id=1", [], |row| {
+                        row.get(0)
+                    })?;
+            let mut stmt = self.conn.prepare(
+                "SELECT d.id,d.name,d.state,d.bytes,d.total,d.protected,q.position,d.mode
+                FROM downloads d LEFT JOIN queue_items q ON q.id=d.id
+                WHERE d.state='queued' ORDER BY q.position,d.id",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                if id <= 0
+                    || row.get::<_, Option<i64>>(6)?.is_none()
+                    || row.get::<_, String>(7)? != "Normal"
+                {
+                    invalid = true;
+                    continue;
+                }
+                match decode(row, id as u64) {
+                    Ok(record) => records.push(record),
+                    Err(_) => invalid = true,
+                }
+            }
+            Some(paused)
+        } else {
+            None
+        };
         Ok(Page {
+            queue_paused,
             records,
             remaining,
             invalid,
@@ -303,6 +419,7 @@ fn decode(row: &rusqlite::Row<'_>, id: u64) -> Result<Record> {
                     .is_none_or(|n| filename::validate(n).is_ok())
         });
     let mut snap = Snapshot {
+        hold_queue: false,
         persistent: true,
         source: None,
         not_before: 0,
@@ -335,6 +452,10 @@ fn decode(row: &rusqlite::Row<'_>, id: u64) -> Result<Record> {
     };
     snap.not_before = details.not_before;
     snap.status = match state.as_str() {
+        "queued" if bytes == 0 && details.receipt.is_none() && details.not_before == 0 => {
+            Status::Queued
+        }
+        "queued" => return Err(INVALID),
         "completed" => {
             if request
                 .folder

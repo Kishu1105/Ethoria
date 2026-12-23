@@ -27,7 +27,14 @@ pub fn show(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette, wa
     let footer = Rect::from_min_max(bounds.left_bottom() - vec2(0., 49.), bounds.max);
     status(ui, footer, state, colors);
 
-    let list = Rect::from_min_max(speed_panel.left_bottom(), pos2(inset.right(), footer.top()));
+    let mut list = Rect::from_min_max(speed_panel.left_bottom(), pos2(inset.right(), footer.top()));
+    if state.library.schedule.len() > 0
+        || !state.library.schedule.running()
+        || state.category == Category::Queued
+    {
+        queue_bar(ui, list, state, colors);
+        list.min.y += 45.;
+    }
     if !state.library.records().is_empty()
         || state.category != Category::All
         || state.search.as_ref().is_some_and(|s| !s.is_empty())
@@ -50,6 +57,58 @@ pub fn show(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette, wa
             state.new_download();
         }
     });
+}
+
+fn queue_bar(ui: &Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
+    use crate::queue::Processing;
+    let count = state.library.schedule.len();
+    let mode = state.library.schedule.processing;
+    let (label, action) = match mode {
+        Processing::Running => ("Queue running", "Pause Queue"),
+        Processing::Ready => ("Waiting to start", "Start Queue"),
+        Processing::Paused => ("Queue paused", "Resume Queue"),
+    };
+    let toggle = Rect::from_min_size(bounds.right_top() + vec2(-136., 10.), vec2(136., 32.));
+    let mut hint = format!("{label}   ·   {count} queued");
+    if mode == Processing::Running && state.library.active() {
+        if state.library.can_pause_exit() {
+            if components::action(
+                ui,
+                toggle.translate(vec2(-134., 0.)),
+                "Pause both",
+                None,
+                false,
+                colors,
+            ) {
+                state.library.pause_queue();
+                state.library.pause();
+                ui.ctx().request_repaint();
+            }
+        } else {
+            hint = "Pause Queue keeps this file running. Safe resume unconfirmed.".into();
+        }
+    }
+    let area = Rect::from_min_max(
+        bounds.left_top() + vec2(0., 10.),
+        pos2(
+            toggle.left()
+                - if state.library.can_pause_exit() && mode == Processing::Running {
+                    145.
+                } else {
+                    10.
+                },
+            toggle.bottom(),
+        ),
+    );
+    components::clipped(ui, area, &hint, theme::SMALL, colors.secondary, &hint);
+    if components::action(ui, toggle, action, None, false, colors) {
+        if mode == Processing::Running {
+            state.library.pause_queue();
+        } else if !state.library.run_queue() {
+            state.folder_error = Some("Saving history. Try again shortly.");
+        }
+        ui.ctx().request_repaint();
+    }
 }
 
 fn header(ui: &mut Ui, rect: Rect, state: &mut AppState, colors: Palette) {
@@ -218,13 +277,21 @@ fn status(ui: &Ui, rect: Rect, state: &mut AppState, colors: Palette) {
     let mut cursor = rect.left_center() + vec2(GUTTER, 0.);
     for (label, count) in [
         ("Active", counts.active),
+        (
+            if state.library.schedule.running() {
+                "Queued"
+            } else {
+                "On hold"
+            },
+            state.library.schedule.len(),
+        ),
         ("Paused", counts.paused),
         ("Total", counts.total),
     ] {
         if label != "Active" {
             let h = vec2(0., 7.);
             p.line_segment([cursor - h, cursor + h], Stroke::new(1., colors.border));
-            cursor.x += 20.;
+            cursor.x += 12.;
         }
         let caption = p.text(
             cursor,
@@ -240,7 +307,7 @@ fn status(ui: &Ui, rect: Rect, state: &mut AppState, colors: Palette) {
             theme::CAPTION,
             colors.text,
         );
-        cursor.x = value.right() + 20.;
+        cursor.x = value.right() + 12.;
     }
 
     let area = Rect::from_min_max(

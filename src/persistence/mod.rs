@@ -54,6 +54,7 @@ pub struct Preferences {
 }
 #[derive(Clone)]
 pub enum Change {
+    Queue(crate::queue::Edit),
     Save(Box<Record>),
     Remove(u64),
     Clear(bool),
@@ -117,6 +118,7 @@ impl Journal {
                         }
                     };
                     let result = match change {
+                        Change::Queue(edit) => db.queue_edit(&edit).map(|_| None),
                         Change::Load(cursor) => db.page(cursor).map(Some),
                         Change::Save(r) => db.save(&r).map(|_| None),
                         Change::Remove(id) => db.delete(id).map(|_| None),
@@ -153,6 +155,9 @@ impl Journal {
         self.queue
             .iter()
             .any(|op| matches!(op,Change::Save(r) if r.id==id))
+    }
+    pub fn accepting_edits(&self) -> bool {
+        self.error.is_none() && self.queue.len() < 16
     }
     pub fn busy(&self) -> bool {
         !self.queue.is_empty()

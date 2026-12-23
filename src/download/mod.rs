@@ -6,6 +6,7 @@ mod range;
 #[cfg(test)]
 mod resume_tests;
 mod retry;
+mod scheduling;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -74,6 +75,7 @@ pub enum PauseReason {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Status {
+    Queued,
     Connecting,
     Downloading,
     Pausing,
@@ -111,6 +113,7 @@ impl Status {
 
 #[derive(Clone)]
 pub struct Snapshot {
+    pub hold_queue: bool,
     pub source: Option<Url>,
     pub not_before: u64,
     pub receipt: Option<std::sync::Arc<Receipt>>,
@@ -129,6 +132,7 @@ impl Snapshot {
     }
     fn new(request: &Request) -> Self {
         Self {
+            hold_queue: false,
             receipt: None,
             source: None,
             not_before: 0,
@@ -151,6 +155,7 @@ impl Record {
     pub fn matches(&self, category: Category, lowercase_query: &str) -> bool {
         let in_category = match category {
             Category::All => true,
+            Category::Queued => self.current.status == Status::Queued,
             Category::Active => self.current.status.active(),
             Category::Completed => {
                 matches!(self.current.status, Status::Completed | Status::Missing)
@@ -166,6 +171,8 @@ impl Record {
 
 #[derive(Default)]
 pub struct Library {
+    pub schedule: crate::queue::Scheduler,
+    restoring: bool,
     pub journal: Option<Journal>,
     records: Vec<Record>,
     next_id: u64,
@@ -177,6 +184,7 @@ pub struct Library {
 impl Library {
     pub fn restore(journal: Journal, next_id: u64) -> Self {
         Self {
+            restoring: true,
             journal: Some(journal),
             next_id,
             ..Default::default()
@@ -297,6 +305,15 @@ impl Library {
         if let Some(page) = page {
             j.invalid |= page.invalid;
             j.remaining = page.remaining;
+            if let Some(paused) = page.queue_paused {
+                for record in &page.records {
+                    if record.current.status == Status::Queued {
+                        self.schedule.append(record.id)
+                    }
+                }
+                self.schedule.restore(paused);
+                self.restoring = false;
+            }
             self.records.extend(page.records);
         }
         match op {
@@ -317,6 +334,7 @@ impl Library {
             }
             _ => {}
         }
+        self.dispatch_next();
     }
     pub fn records(&self) -> &[Record] {
         &self.records
@@ -530,6 +548,9 @@ impl Library {
             }
             let remove = cleanup.remove && status == Status::Cancelled;
             self.cleanup = None;
+            if self.journal.is_none() {
+                self.dispatch_next()
+            }
             if remove {
                 self.remove(id)
             } else {
@@ -538,14 +559,21 @@ impl Library {
         }
         if let Some(attempt) = &mut self.active
             && let Some(record) = self.records.iter_mut().find(|r| r.id == attempt.id)
-            && attempt.poll(&mut record.current)
+            && attempt.poll(&mut record.current, self.engine.generation())
         {
             let id = attempt.id;
             if let Some(source) = record.current.source.take() {
                 record.request.url = source
             }
+            let hold = record.current.hold_queue;
             self.active = None;
             self.persist(id);
+            if hold && self.schedule.len() > 0 {
+                self.pause_queue()
+            }
+            if self.journal.is_none() {
+                self.dispatch_next()
+            }
         }
     }
 }

@@ -75,7 +75,11 @@ pub(super) async fn run(
     if !resuming && retained.is_none() {
         // Save the request before the first GET. This record alone never
         // authorizes touching any file, even if its name matches.
-        job.commit(s).await?;
+        job.commit(s).await.inspect_err(|_| s.hold_queue = true)?;
+        if !job.request.folder.is_dir() {
+            s.hold_queue = true;
+            return Err("Destination unavailable. Reconnect the drive or check the folder.");
+        }
     }
     if let Some(entry) = retained.as_mut()
         && entry.sealed
@@ -123,6 +127,7 @@ pub(super) async fn run(
         // In-memory sessions have no recovery journal. Keep the manual
         // interruption behaviour for these sessions.
         if backoff.exhausted() && job.writer.is_some() {
+            s.hold_queue = true;
             s.not_before = backoff.until;
             if s.progress.bytes == 0 {
                 if let Some(empty) = retained.take() {
@@ -337,7 +342,8 @@ async fn attempt(
         );
         s.progress.total = response.content_length();
         let mut created = Saved {
-            file: Partial::create(&job.request.folder, &s.name)?,
+            file: Partial::create(&job.request.folder, &s.name)
+                .inspect_err(|_| s.hold_queue = true)?,
             resource: Resource::from_response(&response),
             offset: 0,
             sealed: false,
@@ -348,6 +354,7 @@ async fn attempt(
         if job.writer.is_some()
             && let Err(e) = job.checkpoint(s, &mut created, Status::Downloading).await
         {
+            s.hold_queue = true;
             created.file.discard()?;
             return Err(e);
         }
@@ -409,7 +416,7 @@ async fn attempt(
                     s.progress.bytes=entry.offset;
                     return Ok(Status::Paused(PauseReason::Restart("Wrong response length. Restart is required.")))
                 }
-                entry.file.write(&bytes)?;
+                entry.file.write(&bytes).inspect_err(|_|s.hold_queue=true)?;
                 s.progress.bytes=next;
             }
         }

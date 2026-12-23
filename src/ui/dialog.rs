@@ -33,7 +33,9 @@ fn modal(id: &str, colors: Palette) -> Modal {
 }
 
 pub fn show(ctx: &Context, state: &mut AppState, colors: Palette, opening: bool) {
-    let busy = state.library.active();
+    let immediate = state.library.can_start_now();
+    let mut add = false;
+    let mut switch = false;
     let pending = state.pending.is_some();
     let Some(draft) = &mut state.draft else {
         return;
@@ -60,9 +62,34 @@ pub fn show(ctx: &Context, state: &mut AppState, colors: Palette, opening: bool)
         ) {
             ui.close();
         }
+        let multi = state.multiple.is_some();
+        if components::action(
+            ui,
+            Rect::from_min_size(at(284., 0.), vec2(140., 30.)),
+            if multi { "Single URL" } else { "Multiple URLs" },
+            None,
+            false,
+            colors,
+        ) {
+            switch = true;
+            if multi {
+                state.multiple = None;
+            } else {
+                let text = draft.url.clone();
+                let parsed = crate::queue::Batch::parse(&text);
+                state.multiple = Some(crate::app::MultiInput { text, parsed });
+            }
+            state.folder_error = None;
+        }
         for (text, y) in [
-            ("URL", 59.),
-            ("Filename", 140.),
+            (
+                if state.multiple.is_some() {
+                    "URLs · one per line"
+                } else {
+                    "URL"
+                },
+                59.,
+            ),
             ("Destination", 221.),
             ("Download mode", 309.),
         ] {
@@ -74,39 +101,94 @@ pub fn show(ctx: &Context, state: &mut AppState, colors: Palette, opening: bool)
                 colors.secondary,
             );
         }
-        if components::field(
-            ui,
-            field(76.),
-            Id::unique(URL_FIELD),
-            &mut draft.url,
-            "https://",
-            colors,
-        ) {
-            draft.suggest();
-        }
-        if components::field(
-            ui,
-            field(157.),
-            Id::unique("filename"),
-            &mut draft.name,
-            "Suggested from URL",
-            colors,
-        ) {
-            draft.edited = true;
-        }
-        let hint = if draft.edited {
-            Category::from_filename(&draft.name)
-        } else {
-            category_hint(&draft.url)
-        };
-        if let Some(kind) = hint {
-            ui.painter().text(
-                at(body.width(), 140.),
-                Align2::RIGHT_CENTER,
-                kind.label(),
-                theme::CAPTION,
-                colors.muted,
+        let mut details = String::new();
+        if let Some(input) = state.multiple.as_mut() {
+            let area = Rect::from_min_size(at(0., 76.), vec2(464., 120.));
+            let mut child = ui.new_child(eframe::egui::UiBuilder::new().max_rect(area));
+            child.set_clip_rect(area);
+            eframe::egui::ScrollArea::vertical()
+                .max_height(120.)
+                .auto_shrink([false, false])
+                .show(&mut child, |ui| {
+                    if ui
+                        .add(
+                            eframe::egui::TextEdit::multiline(&mut input.text)
+                                .id(Id::unique("multi-links"))
+                                .desired_width(444.)
+                                .desired_rows(5)
+                                .hint_text("https://")
+                                .font(theme::BODY),
+                        )
+                        .changed()
+                    {
+                        input.parsed = crate::queue::Batch::parse(&input.text);
+                        state.folder_error = None;
+                    }
+                });
+            let batch = &input.parsed;
+            let count = format!(
+                "{} valid  ·  {} issues",
+                batch.urls.len(),
+                batch.issues.len()
             );
+            ui.painter().text(
+                at(464., 59.),
+                Align2::RIGHT_CENTER,
+                count,
+                theme::CAPTION,
+                colors.secondary,
+            );
+            if let Some((line, why)) = batch.issues.first() {
+                details = format!("Line {line}: {why} Correct all issues before adding.");
+            } else if batch.urls.is_empty() {
+                details = "Paste one HTTP or HTTPS link per line.".into();
+            } else {
+                details = "Each file will use its own name when the transfer starts.".into();
+            }
+        } else {
+            ui.painter().text(
+                at(0., 140.),
+                Align2::LEFT_CENTER,
+                "Filename",
+                theme::SMALL,
+                colors.secondary,
+            );
+            if components::field(
+                ui,
+                field(76.),
+                Id::unique(URL_FIELD),
+                &mut draft.url,
+                "https://",
+                colors,
+            ) {
+                state.folder_error = None;
+                draft.suggest();
+            }
+            if components::field(
+                ui,
+                field(157.),
+                Id::unique("filename"),
+                &mut draft.name,
+                "Suggested from URL",
+                colors,
+            ) {
+                state.folder_error = None;
+                draft.edited = true;
+            }
+            let hint = if draft.edited {
+                Category::from_filename(&draft.name)
+            } else {
+                category_hint(&draft.url)
+            };
+            if let Some(kind) = hint {
+                ui.painter().text(
+                    at(body.width(), 140.),
+                    Align2::RIGHT_CENTER,
+                    kind.label(),
+                    theme::CAPTION,
+                    colors.muted,
+                );
+            }
         }
         let folder = draft
             .folder
@@ -140,15 +222,27 @@ pub fn show(ctx: &Context, state: &mut AppState, colors: Palette, opening: bool)
             &mut draft.mode,
             colors,
         );
-        let validation = draft.validate();
-        let message = if busy {
-            "One download at a time. Wait for the active transfer or cancel it."
-        } else if let Some(message) = state.folder_error {
+        let validation = if let Some(input) = &state.multiple {
+            if draft.folder.is_none() {
+                Err("Choose a destination folder.")
+            } else if draft.mode == DownloadMode::Prism {
+                Err("Prism acceleration is unavailable. Select Normal to download.")
+            } else if !input.parsed.issues.is_empty() || input.parsed.urls.is_empty() {
+                Err(details.as_str())
+            } else {
+                Ok(())
+            }
+        } else {
+            draft.validate()
+        };
+        let message = if let Some(message) = state.folder_error {
             message
         } else if draft.mode == DownloadMode::Prism {
             "Prism acceleration is unavailable. Select Normal to download."
         } else if let Err(message) = validation {
             message
+        } else if state.multiple.is_some() {
+            details.as_str()
         } else if draft.edited {
             "Your filename will be used. Existing files will be kept."
         } else {
@@ -167,37 +261,91 @@ pub fn show(ctx: &Context, state: &mut AppState, colors: Palette, opening: bool)
         if components::action(ui, cancel, "Cancel", None, false, colors) {
             ui.close();
         }
+        let valid = !pending && validation.is_ok();
         let submit = Rect::from_min_size(at(308., 416.), vec2(156., CONTROL));
-        if !busy && !pending && validation.is_ok() {
-            start = components::action(ui, submit, "Start Download", None, true, colors);
+        let label = if !immediate {
+            "Add to Queue"
+        } else if state.multiple.is_some() {
+            "Start Queue"
+        } else {
+            "Start Download"
+        };
+        if valid {
+            if immediate
+                && components::action(
+                    ui,
+                    Rect::from_min_size(at(0., 416.), vec2(150., CONTROL)),
+                    "Add to Queue",
+                    None,
+                    false,
+                    colors,
+                )
+            {
+                add = true;
+            }
+            if components::action(ui, submit, label, None, true, colors) {
+                if immediate { start = true } else { add = true }
+            }
         } else {
             ui.disable();
             ui.place(
                 submit,
-                Button::new(RichText::new("Start Download").font(theme::strong(theme::BUTTON)))
+                Button::new(RichText::new(label).font(theme::strong(theme::BUTTON)))
                     .fill(colors.selected)
                     .stroke(Stroke::NONE)
                     .corner_radius(RADIUS),
             );
         }
     });
-    if opening {
-        ctx.memory_mut(|m| m.request_focus(Id::unique(URL_FIELD)));
+    if opening || switch {
+        let field = if state.multiple.is_some() {
+            "multi-links"
+        } else {
+            URL_FIELD
+        };
+        ctx.memory_mut(|m| m.request_focus(Id::unique(field)));
     }
     if response.should_close() {
         state.draft = None;
+        state.multiple = None;
         state.folder_error = None;
     } else if browse {
         let folder = draft.folder.clone();
         state.folder_action(Action::Browse(folder), ctx);
-    } else if start
-        && let Some(request) = draft.request()
-        && state.library.start(request)
-    {
+    } else if start || add {
+        let Some(folder) = &draft.folder else { return };
+        let result = if let Some(input) = &state.multiple {
+            let requests = input
+                .parsed
+                .urls
+                .iter()
+                .map(|url| crate::download::Request {
+                    url: url.clone(),
+                    folder: folder.clone(),
+                    edited: None,
+                })
+                .collect();
+            state.library.enqueue(requests, start)
+        } else if let Some(request) = draft.request() {
+            if add {
+                state.library.enqueue(vec![request], false)
+            } else if state.library.start(request) {
+                Ok(())
+            } else {
+                Err("Could not start the download.")
+            }
+        } else {
+            return;
+        };
+        if let Err(message) = result {
+            state.folder_error = Some(message);
+            return;
+        }
+        state.multiple = None;
         state.mode = draft.mode;
         state.destination = draft.folder.clone();
         state.draft = None;
-        state.category = Category::All;
+        state.category = if add { Category::Queued } else { Category::All };
         state.search = None;
         state.folder_error = None;
         ctx.request_repaint();

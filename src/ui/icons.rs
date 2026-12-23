@@ -49,6 +49,7 @@ pub fn window_icon() -> IconData {
 #[derive(Clone, Copy)]
 pub enum Icon {
     Grid,
+    Queue,
     Download,
     Pause,
     Play,
@@ -91,6 +92,12 @@ impl Icon {
             );
         };
         match self {
+            Self::Queue => {
+                for y in [-6., 0., 6.] {
+                    p.circle_filled(pt(-7., y), 1.15, color);
+                    line(-3., y, 8., y);
+                }
+            }
             Self::Play => {
                 p.add(eframe::egui::Shape::convex_polygon(
                     vec![pt(-5., -7.), pt(7., 0.), pt(-5., 7.)],

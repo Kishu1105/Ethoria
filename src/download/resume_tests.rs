@@ -694,3 +694,6 @@ fn locked_database_does_not_acknowledge_pause_until_retry() {
     assert!(lib.records().is_empty());
     close_normally(lib);
 }
+
+#[path = "recovery_tests.rs"]
+mod recovery;

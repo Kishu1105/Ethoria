@@ -1,12 +1,9 @@
+mod transfer;
 use super::{
     PauseReason, Receipt, Record, Request, Snapshot, Status, client, filename, progress::Meter,
     range::Resource, storage::Partial,
 };
-use std::{
-    collections::HashMap,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, thread, time::Duration};
 use tokio::sync::{mpsc, oneshot, watch};
 
 const SAMPLE: Duration = Duration::from_millis(200);
@@ -19,12 +16,16 @@ pub enum Stop {
 
 struct Job {
     id: u64,
+    writer: Option<crate::persistence::Writer>,
+    replacement: Option<reqwest::Url>,
+    wake: std::sync::Arc<tokio::sync::Notify>,
     request: Request,
     events: watch::Sender<Snapshot>,
     stop: oneshot::Receiver<Stop>,
 }
 
 pub struct Attempt {
+    pub wake: std::sync::Arc<tokio::sync::Notify>,
     pub id: u64,
     updates: watch::Receiver<Snapshot>,
     stop: Option<oneshot::Sender<Stop>>,
@@ -118,7 +119,12 @@ impl Engine {
         }
         Some(())
     }
-    pub fn submit(&mut self, record: &mut Record) -> Option<Attempt> {
+    pub fn submit(
+        &mut self,
+        record: &mut Record,
+        writer: Option<crate::persistence::Writer>,
+        replacement: Option<reqwest::Url>,
+    ) -> Option<Attempt> {
         if self.ensure_worker().is_none() {
             record.current.status = Status::Failed(WORKER_ERROR);
             return None;
@@ -126,7 +132,11 @@ impl Engine {
         // A fresh pair of channels per attempt prevents old updates crossing a retry.
         let (events, updates) = watch::channel(record.current.clone());
         let (stop, rx) = oneshot::channel();
+        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
         let job = Job {
+            writer,
+            replacement,
+            wake: wake.clone(),
             id: record.id,
             request: record.request.clone(),
             events,
@@ -137,6 +147,7 @@ impl Engine {
             return None;
         }
         Some(Attempt {
+            wake,
             id: record.id,
             updates,
             stop: Some(stop),
@@ -148,6 +159,7 @@ struct Saved {
     file: Partial,
     resource: Resource,
     offset: u64,
+    sealed: bool,
 }
 
 fn discard(saved: &mut HashMap<u64, Saved>, command: Discard) {
@@ -192,6 +204,12 @@ fn worker(mut queue: mpsc::Receiver<Job>, mut cleanup: mpsc::Receiver<Discard>) 
             let mut snapshot = job.events.borrow().clone();
             let mut retained = saved.remove(&job.id);
             let resuming = snapshot.status == Status::Resuming;
+            if resuming {
+                job.events.send_modify(|s| {
+                    s.status = Status::Verifying;
+                    s.progress.rate = 0;
+                });
+            }
             if retained.is_none()
                 && let Some(r) = &snapshot.receipt
                 && let Some(resource) = Resource::restore(&r.remote)
@@ -201,6 +219,7 @@ fn worker(mut queue: mpsc::Receiver<Job>, mut cleanup: mpsc::Receiver<Discard>) 
                     file,
                     resource,
                     offset: r.offset,
+                    sealed: r.sealed,
                 });
             }
             let saving_again = snapshot.status == Status::Pausing;
@@ -213,7 +232,7 @@ fn worker(mut queue: mpsc::Receiver<Job>, mut cleanup: mpsc::Receiver<Discard>) 
                 }
                 snapshot.receipt = None;
             }
-            let result = if saving_again {
+            let result = if saving_again && !retained.as_ref().is_some_and(|s| s.sealed) {
                 if let Some(entry) = retained.as_mut() {
                     pause(entry, &mut snapshot, entry.resource.pause_reason())
                 } else {
@@ -222,7 +241,7 @@ fn worker(mut queue: mpsc::Receiver<Job>, mut cleanup: mpsc::Receiver<Discard>) 
             } else {
                 match &client {
                     Ok(client) => {
-                        let future = transfer(client, &mut job, &mut snapshot, &mut retained);
+                        let future = transfer::run(client, &mut job, &mut snapshot, &mut retained);
                         tokio::pin!(future);
                         loop {
                             tokio::select! {
@@ -234,20 +253,7 @@ fn worker(mut queue: mpsc::Receiver<Job>, mut cleanup: mpsc::Receiver<Discard>) 
                     Err(message) => Err(*message),
                 }
             };
-            // A local write/sync/finalization error must not throw away a
-            // previously validated prefix. Keep the handle even if rollback
-            // itself fails, and require an explicit restart in that case.
-            snapshot.status = match (result, retained.as_mut()) {
-                (Err(e), Some(saved_file)) if resuming => {
-                    snapshot.progress.bytes = saved_file.offset;
-                    let reason = match saved_file.file.rollback(saved_file.offset) {
-                        Ok(()) => PauseReason::Retry(e),
-                        Err(reason) => PauseReason::Restart(reason),
-                    };
-                    Status::Paused(reason)
-                }
-                (other, _) => other.unwrap_or_else(Status::Failed),
-            };
+            snapshot.status = result.unwrap_or_else(Status::Failed);
             snapshot.progress.rate = 0;
             if matches!(snapshot.status, Status::Paused(_))
                 && matches!(job.stop.try_recv(), Ok(Stop::Cancel))
@@ -260,6 +266,7 @@ fn worker(mut queue: mpsc::Receiver<Job>, mut cleanup: mpsc::Receiver<Discard>) 
                         Ok(stamp) => {
                             snapshot.receipt = Some(std::sync::Arc::new(Receipt {
                                 stamp,
+                                sealed: entry.sealed,
                                 offset: entry.offset,
                                 remote: entry.resource.export(),
                             }))
@@ -297,154 +304,4 @@ fn pause(entry: &mut Saved, s: &mut Snapshot, reason: PauseReason) -> Result<Sta
         reason
     };
     Ok(Status::Paused(reason))
-}
-
-async fn transfer(
-    client: &reqwest::Client,
-    job: &mut Job,
-    s: &mut Snapshot,
-    retained: &mut Option<Saved>,
-) -> Result<Status, &'static str> {
-    let resuming = s.status == Status::Resuming;
-    let mut response = if resuming {
-        let Some(entry) = retained.as_mut() else {
-            return Ok(Status::Paused(PauseReason::Restart(
-                "Saved file missing or changed. Restart to download a fresh copy.",
-            )));
-        };
-        let offset = match entry.file.verify(&job.request.folder, entry.offset) {
-            Ok(n) => n,
-            Err(e) => return Ok(Status::Paused(PauseReason::Restart(e))),
-        };
-        let result = tokio::select! {
-            biased;
-            _=&mut job.stop=>return Ok(Status::Cancelled),
-            result=entry.resource.resume(client,offset,s.progress.total)=>result,
-        };
-        let (response, total) = match result {
-            Ok(parts) => parts,
-            Err(reason) => return Ok(Status::Paused(reason)),
-        };
-        if let Err(e) = entry.file.resume_writes(&job.request.folder, offset) {
-            return Ok(Status::Paused(PauseReason::Restart(e)));
-        }
-        s.progress.bytes = offset;
-        s.progress.total = Some(total);
-        response
-    } else {
-        let response = tokio::select! {
-            biased;
-            _=&mut job.stop=>return Ok(Status::Cancelled),
-            result=client::get(client,&job.request.url)=>result?,
-        };
-        let disposition = response
-            .headers()
-            .get(reqwest::header::CONTENT_DISPOSITION)
-            .and_then(|v| std::str::from_utf8(v.as_bytes()).ok());
-        s.name = filename::choose(
-            job.request.edited.as_deref(),
-            disposition,
-            response.url(),
-            &job.request.url,
-        );
-        s.progress.total = response.content_length();
-        *retained = Some(Saved {
-            file: Partial::create(&job.request.folder, &s.name)?,
-            resource: Resource::from_response(&response),
-            offset: 0,
-        });
-        response
-    };
-    let entry = retained.as_mut().ok_or(WORKER_ERROR)?;
-    s.can_pause_exit = entry.resource.pause_reason() == PauseReason::Ready
-        && (resuming
-            || response
-                .headers()
-                .get(reqwest::header::ACCEPT_RANGES)
-                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"bytes")));
-    s.status = Status::Downloading;
-    job.events.send_replace(s.clone());
-    let start = s.progress.bytes;
-    let mut meter = Meter::new(Instant::now());
-    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + SAMPLE, SAMPLE);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let framed_length = response.content_length().is_some();
-    let outcome = loop {
-        tokio::select! {
-            biased;
-            stop=&mut job.stop=>{
-                if !matches!(stop,Ok(Stop::Pause)){return Ok(Status::Cancelled)}
-                break Ok(true)
-            },
-            _=tick.tick()=>{
-                s.progress.rate=meter.sample(Instant::now(),s.progress.bytes-start);
-                job.events.send_modify(|latest| latest.progress = s.progress);
-            }
-            part=response.chunk()=>{
-                let bytes=match part{
-                    Ok(Some(bytes))=>bytes,
-                    Ok(None) if s.progress.total.is_none_or(|n|n==s.progress.bytes)=>break Ok(false),
-                    Ok(None)=>break Err("Incomplete transfer. The connection ended early."),
-                    Err(e) if !e.is_timeout() && s.progress.total.is_some_and(|n|n!=s.progress.bytes)=>break Err("Incomplete transfer. The connection ended early."),
-                    Err(e)=>break Err(client::network_error(&e)),
-                };
-                let next=s.progress.bytes.checked_add(bytes.len() as u64).ok_or("File too large.")?;
-                if s.progress.total.is_some_and(|total|next>total){
-                    if !resuming{return Err("The file exceeded its expected length.")}
-                    entry.file.rollback(start)?;
-                    s.progress.bytes=start;
-                    return Ok(Status::Paused(PauseReason::Restart("Wrong response length. Restart is required.")))
-                }
-                entry.file.write(&bytes)?;
-                s.progress.bytes=next;
-            }
-        }
-    };
-    // Release the response before syncing. A complete verified body wins a
-    // simultaneous pause, so it cannot be stranded at the end of a file.
-    drop(response);
-    let full = s.progress.total == Some(s.progress.bytes);
-    match outcome {
-        Ok(true) if !full => return pause(entry, s, entry.resource.pause_reason()),
-        Ok(true) if !framed_length => {
-            return pause(
-                entry,
-                s,
-                PauseReason::Restart(
-                    "The transfer ended without a verified boundary. Restart is required.",
-                ),
-            );
-        }
-        Err(e)
-            if resuming
-                || (s.progress.bytes > 0
-                    && entry.resource.pause_reason() == PauseReason::Ready) =>
-        {
-            return pause(
-                entry,
-                s,
-                if full {
-                    PauseReason::Restart("The server did not finish cleanly. Restart is required.")
-                } else {
-                    PauseReason::Retry(e)
-                },
-            );
-        }
-        Err(e) => return Err(e),
-        _ => {}
-    }
-    entry.file.finish_writes(s.progress.bytes)?;
-    if resuming {
-        entry.file.verify(&job.request.folder, s.progress.bytes)?;
-    }
-    if outcome != Ok(true)
-        && matches!(
-            job.stop.try_recv(),
-            Ok(Stop::Cancel) | Err(oneshot::error::TryRecvError::Closed)
-        )
-    {
-        return Ok(Status::Cancelled);
-    }
-    s.name = entry.file.publish(&s.name)?;
-    Ok(Status::Completed)
 }

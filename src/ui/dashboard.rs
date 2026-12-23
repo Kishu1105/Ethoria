@@ -73,6 +73,24 @@ fn header(ui: &mut Ui, rect: Rect, state: &mut AppState, colors: Palette) {
         vec2(CONTROL, CONTROL),
     );
     if state.search.is_none() && state.library.journal.is_some() && state.counts().total > 0 {
+        let recovery = state.library.recoveries();
+        if recovery > 0 && state.category == Category::All {
+            let review =
+                Rect::from_center_size(search.center() - vec2(175., 0.), vec2(131., CONTROL));
+            if components::button(ui, review, "Review recoveries", colors)
+                .on_hover_text("Review interrupted downloads in Paused")
+                .clicked()
+            {
+                state.category = Category::Paused;
+            }
+            ui.painter().text(
+                review.center(),
+                Align2::CENTER_CENTER,
+                format!("Review saved ({recovery})"),
+                theme::SMALL,
+                colors.text,
+            );
+        }
         let clear = Rect::from_center_size(search.center() - vec2(66., 0.), vec2(74., CONTROL));
         if components::button(ui, clear, "Clear history", colors)
             .on_hover_text("Manage saved history")
@@ -90,6 +108,7 @@ fn header(ui: &mut Ui, rect: Rect, state: &mut AppState, colors: Palette) {
     }
     let search_id = Id::unique("search-input");
     let shortcuts = state.confirm.is_none()
+        && state.replacement.is_none()
         && state.draft.is_none()
         && matches!(state.exit, crate::app::Exit::Open);
     let mut focus_search = shortcuts && ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::F));

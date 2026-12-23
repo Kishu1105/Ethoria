@@ -28,6 +28,7 @@ pub struct Remaining {
     pub total: usize,
     pub completed: usize,
     pub paused: usize,
+    pub recoverable: usize,
 }
 pub struct Page {
     pub records: Vec<Record>,
@@ -48,6 +49,8 @@ struct Details {
     url: String,
     edited: Option<String>,
     receipt: Option<Receipt>,
+    #[serde(default)]
+    not_before: u64,
 }
 
 fn integer(n: u64) -> Result<i64> {
@@ -143,25 +146,47 @@ impl Database {
         Ok(())
     }
     pub fn save(&mut self, r: &Record) -> Result<()> {
+        self.commit(r)
+    }
+    fn commit(&self, r: &Record) -> Result<()> {
         let snap = &r.current;
         let (state, failure) = match snap.status {
             Status::Completed => ("completed", None),
             Status::Failed(msg) => ("failed", Some(msg)),
             Status::Cancelled => ("cancelled", None),
+            Status::Paused(PauseReason::Unavailable)
+                if snap.receipt.as_ref().is_some_and(|r| r.sealed) =>
+            {
+                ("publishing", None)
+            }
+            Status::Paused(PauseReason::Unavailable)
+                if snap.receipt.as_ref().is_some_and(|r| r.streaming()) =>
+            {
+                ("streaming", None)
+            }
+            Status::Paused(PauseReason::Start) => ("deferred", None),
+            Status::Paused(PauseReason::Finish) | Status::Finalizing => ("publishing", None),
+            Status::Waiting(..) => ("waiting", None),
+            Status::Downloading => ("streaming", None),
             Status::Paused(PauseReason::Restart(msg)) => ("restart", Some(msg)),
             Status::Paused(_) => ("paused", None),
             s if s.active() => ("interrupted", None),
             _ => return Err(INVALID),
         };
-        if matches!(snap.status, Status::Paused(_))
-            && snap
-                .receipt
-                .as_ref()
-                .is_none_or(|r| r.offset != snap.progress.bytes)
+        if let Some(receipt) = &snap.receipt {
+            if receipt.offset != snap.progress.bytes
+                || (state == "publishing"
+                    && (!receipt.sealed || snap.progress.total != Some(receipt.offset)))
+            {
+                return Err(INVALID);
+            }
+        } else if matches!(state, "streaming" | "publishing" | "paused" | "restart")
+            || (state == "waiting" && snap.progress.bytes != 0)
         {
             return Err(INVALID);
         }
         let details = Details {
+            not_before: snap.not_before,
             id: r.id,
             name: snap.name.clone(),
             state: state.into(),
@@ -174,7 +199,7 @@ impl Database {
         };
         let blob = protection::protect(&serde_json::to_vec(&details).map_err(|_| INVALID)?)?;
         let category = Category::from_filename(&snap.name).map_or("Other", Category::label);
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.unchecked_transaction()?;
         tx.execute("INSERT INTO downloads(id,name,category,state,bytes,total,mode,protected,failure,created,updated,completed)
             VALUES(?1,?2,?3,?4,?5,?6,'Normal',?7,?8,unixepoch(),unixepoch(),CASE WHEN ?4='completed' THEN unixepoch() END)
             ON CONFLICT(id) DO UPDATE SET name=excluded.name, category=excluded.category,state=excluded.state,bytes=excluded.bytes,
@@ -197,6 +222,7 @@ impl Database {
         let mut stmt = self.conn.prepare(SELECT)?;
         let mut rows = stmt.query(params![integer(before)?, PAGE])?;
         let mut records = Vec::new();
+        let mut reconciled = Vec::new();
         let mut cursor = before;
         let mut invalid = false;
         while let Some(row) = rows.next()? {
@@ -208,13 +234,27 @@ impl Database {
             }
             cursor = id as u64;
             match decode(row, cursor) {
-                Ok(r) => records.push(r),
+                Ok(r) => {
+                    if r.current.status == Status::Completed
+                        && row.get::<_, String>(2)? == "publishing"
+                    {
+                        reconciled.push(records.len());
+                    }
+                    records.push(r)
+                }
                 Err(_) => invalid = true,
             }
         }
+        drop(rows);
+        drop(stmt);
+        // Repeating this after another interruption is safe: no additional
+        // file is created and the same protected publication is revalidated.
+        for i in reconciled {
+            self.commit(&records[i])?
+        }
         let remaining = self.conn.query_row(
             "SELECT count(*),count(*) FILTER(WHERE state='completed'),
-                count(*) FILTER(WHERE state IN ('paused','restart')) FROM downloads WHERE id<?1",
+                count(*) FILTER(WHERE state IN ('paused','restart','deferred','streaming','publishing','waiting')),count(*) FILTER(WHERE state IN ('streaming','publishing','waiting')) FROM downloads WHERE id<?1",
             [integer(cursor)?],
             |r| {
                 Ok(Remaining {
@@ -222,6 +262,7 @@ impl Database {
                     total: r.get::<_, i64>(0)? as usize,
                     completed: r.get::<_, i64>(1)? as usize,
                     paused: r.get::<_, i64>(2)? as usize,
+                    recoverable:r.get::<_,i64>(3)? as usize,
                 })
             },
         )?;
@@ -263,6 +304,8 @@ fn decode(row: &rusqlite::Row<'_>, id: u64) -> Result<Record> {
         });
     let mut snap = Snapshot {
         persistent: true,
+        source: None,
+        not_before: 0,
         can_pause_exit: false,
         name,
         progress: Progress {
@@ -290,6 +333,7 @@ fn decode(row: &rusqlite::Row<'_>, id: u64) -> Result<Record> {
         folder: details.folder,
         edited: details.edited,
     };
+    snap.not_before = details.not_before;
     snap.status = match state.as_str() {
         "completed" => {
             if request
@@ -305,12 +349,47 @@ fn decode(row: &rusqlite::Row<'_>, id: u64) -> Result<Record> {
         }
         "cancelled" => Status::Cancelled,
         "failed" => Status::Failed("Previous attempt failed. Retry to start over."),
+        "deferred" | "waiting" if bytes == 0 && details.receipt.is_none() => {
+            Status::Paused(PauseReason::Start)
+        }
+        "streaming" | "waiting" | "publishing" => {
+            let r = details
+                .receipt
+                .filter(|r| r.offset == bytes && r.sealed == (state == "publishing"))
+                .ok_or(INVALID)?;
+            if r.sealed && total != Some(bytes) {
+                return Err(INVALID);
+            }
+            if r.sealed && r.verified(&request.folder, Some(&snap.name)) {
+                Status::Completed
+            } else {
+                let reason = if r.blocked(&request.folder, &snap.name) {
+                    PauseReason::Unavailable
+                } else if !r.verified(&request.folder, None) {
+                    PauseReason::Restart(
+                        "Saved file missing or modified. Restart for a fresh copy.",
+                    )
+                } else if r.sealed {
+                    PauseReason::Finish
+                } else if bytes == 0 {
+                    PauseReason::Restart("No bytes were committed. Restart to download again.")
+                } else if r.resumable() && total != Some(bytes) {
+                    PauseReason::Recovered
+                } else {
+                    PauseReason::Restart("Resume cannot be verified. Restart for a fresh copy.")
+                };
+                snap.receipt = Some(std::sync::Arc::new(r));
+                Status::Paused(reason)
+            }
+        }
         "paused" | "restart" => {
             let receipt = details
                 .receipt
                 .filter(|r| r.offset == bytes)
                 .ok_or(INVALID)?;
-            let reason = if !receipt.available(&request.folder) {
+            let reason = if receipt.blocked(&request.folder, &snap.name) {
+                PauseReason::Unavailable
+            } else if !receipt.available(&request.folder) {
                 PauseReason::Restart("Saved file missing or changed. Restart for a new copy.")
             } else if state == "restart" || !receipt.resumable() {
                 PauseReason::Restart("Safe continuation unavailable. Restart for a new copy.")

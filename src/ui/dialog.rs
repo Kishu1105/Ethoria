@@ -498,6 +498,54 @@ pub fn storage_error(ctx: &Context, state: &mut AppState, colors: Palette, messa
         }
     });
 }
+pub fn replacement(ctx: &Context, state: &mut AppState, colors: Palette) {
+    let Some((id, raw)) = state.replacement.as_mut() else {
+        return;
+    };
+    let mut apply = false;
+    let mut fresh = false;
+    let response=modal("replace-link",colors).show(ctx,|ui|{
+        ui.set_width(465.);
+        ui.label(RichText::new("Replace URL").font(theme::strong(theme::TITLE)).color(colors.text));
+        ui.add_space(10.);
+        ui.label("Use a refreshed link for the same address. Ethoria rechecks the saved bytes against the server before continuing. This uses additional data.");
+        ui.add_space(12.);
+        let (rect,_)=ui.allocate_exact_size(vec2(465.,CONTROL),Sense::hover());
+        components::field(ui,rect,Id::unique("replacement-url"),raw,"https://",colors);
+        let valid=filename::parse_url(raw).is_ok();
+        ui.label(if !valid{"Enter an HTTP or HTTPS link without login details."}else{"A separate copy keeps the current partial untouched."});
+        ui.add_space(14.);
+        ui.horizontal(|ui|{
+            if ui.button("Cancel").clicked(){ui.close()}
+            fresh=ui.add_enabled(valid,Button::new("New download")).clicked();
+            apply=ui.add_enabled(valid,Button::new("Verify and resume")).clicked();
+        });
+    });
+    let id = *id;
+    if response.should_close() {
+        state.replacement = None
+    } else if fresh {
+        let url = std::mem::take(raw);
+        state.replacement = None;
+        state.new_download();
+        if let Some(d) = state.draft.as_mut() {
+            d.url = url;
+            d.suggest()
+        }
+    } else if apply {
+        if state.library.replace_url(id, raw) {
+            state.category = Category::All;
+            state.search = None;
+            state.folder_error = None;
+        } else {
+            state.folder_error =
+                Some("Wait for the active operation or server delay before trying again.");
+        }
+        state.replacement = None;
+        ctx.request_repaint();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

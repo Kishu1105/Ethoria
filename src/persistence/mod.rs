@@ -9,7 +9,7 @@ use database::{Database, Page, Remaining};
 use std::{
     collections::VecDeque,
     path::PathBuf,
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::mpsc::{self, Receiver},
     thread,
     time::Duration,
 };
@@ -60,8 +60,27 @@ pub enum Change {
     Prefs(Preferences),
     Load(u64),
 }
+// A transfer waits for its own SQLite commit, independently of the GUI's
+// latest-value progress channel. Neither a dropped frame nor a stale UI event
+// can acknowledge a durability barrier.
+enum Operation {
+    Ui(Change),
+    Checkpoint(Box<Record>, tokio::sync::oneshot::Sender<Result<()>>),
+}
+#[derive(Clone)]
+pub struct Writer(tokio::sync::mpsc::Sender<Operation>);
+impl Writer {
+    pub async fn save(&self, record: Record) -> Result<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.0
+            .send(Operation::Checkpoint(Box::new(record), tx))
+            .await
+            .map_err(|_| WORKER)?;
+        rx.await.map_err(|_| WORKER)?
+    }
+}
 pub struct Journal {
-    tx: SyncSender<Change>,
+    tx: tokio::sync::mpsc::Sender<Operation>,
     rx: Receiver<Result<Option<Page>>>,
     queue: VecDeque<Change>,
     waiting: bool,
@@ -73,7 +92,7 @@ pub struct Journal {
 impl Journal {
     pub fn start(root: PathBuf) -> Result<(Self, u64)> {
         let (init, ready) = mpsc::sync_channel(1);
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
         let (reply, results) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("ethoria-history".into())
@@ -89,7 +108,14 @@ impl Journal {
                 if init.send(Ok(boot)).is_err() {
                     return;
                 }
-                while let Ok(change) = rx.recv() {
+                while let Some(op) = rx.blocking_recv() {
+                    let change = match op {
+                        Operation::Ui(change) => change,
+                        Operation::Checkpoint(record, ack) => {
+                            let _ = ack.send(db.save(&record));
+                            continue;
+                        }
+                    };
                     let result = match change {
                         Change::Load(cursor) => db.page(cursor).map(Some),
                         Change::Save(r) => db.save(&r).map(|_| None),
@@ -120,6 +146,14 @@ impl Journal {
         j.push(Change::Load(i64::MAX as u64));
         Ok((j, id))
     }
+    pub fn writer(&self) -> Writer {
+        Writer(self.tx.clone())
+    }
+    pub fn pending(&self, id: u64) -> bool {
+        self.queue
+            .iter()
+            .any(|op| matches!(op,Change::Save(r) if r.id==id))
+    }
     pub fn busy(&self) -> bool {
         !self.queue.is_empty()
     }
@@ -132,7 +166,7 @@ impl Journal {
             && self.error.is_none()
             && let Some(next) = self.queue.front()
         {
-            if self.tx.try_send(next.clone()).is_err() {
+            if self.tx.try_send(Operation::Ui(next.clone())).is_err() {
                 self.error = Some(WORKER)
             } else {
                 self.waiting = true;

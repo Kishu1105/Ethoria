@@ -40,10 +40,14 @@ fn identity(file: &File) -> Result<(u32, u32, u32), &'static str> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the file remains open for the call and info is a complete writable structure.
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-    if ok == 0
-        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || info.nNumberOfLinks != 1
-    {
+    if ok == 0 {
+        return Err(UNAVAILABLE);
+    }
+    checked_identity(&info)
+}
+
+fn checked_identity(info: &BY_HANDLE_FILE_INFORMATION) -> Result<(u32, u32, u32), &'static str> {
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.nNumberOfLinks != 1 {
         return Err(UNAVAILABLE);
     }
     Ok((
@@ -57,10 +61,100 @@ fn identity(file: &File) -> Result<(u32, u32, u32), &'static str> {
 pub struct Stamp {
     path: PathBuf,
     identity: (u32, u32, u32),
-    digest: [u8; 32],
+    pub(super) digest: [u8; 32],
+    // Older, manually paused receipts require exact lengths.
+    #[serde(default)]
+    pub(super) allow_tail: bool,
 }
 
 impl Stamp {
+    fn open_exclusive(&self) -> io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&self.path)
+    }
+
+    // Probe access without creating, truncating or deleting anything. A sharing
+    // violation or permission change can be temporary even on a mounted drive.
+    pub(super) fn blocked(&self, folder: &Path, published: Option<&str>) -> bool {
+        let Ok(dir) = folder.canonicalize() else {
+            return true;
+        };
+        if !dir.is_dir() || self.path.parent() != Some(dir.as_path()) {
+            return true;
+        }
+        let denied = |e: io::Error| {
+            e.kind() == io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(32 | 33))
+        };
+        match self.open_exclusive() {
+            Ok(_) => false,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => published
+                .filter(|name| validate(name).is_ok())
+                .is_some_and(|name| {
+                    OpenOptions::new()
+                        .read(true)
+                        .share_mode(0)
+                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                        .open(dir.join(name))
+                        .is_err_and(denied)
+                }),
+            Err(e) => denied(e),
+        }
+    }
+
+    // Read exactly the committed prefix, never hash a speculative tail into it.
+    fn verify_prefix(
+        &self,
+        file: &mut File,
+        bytes: u64,
+        allow_tail: bool,
+    ) -> Result<ring::digest::Context, &'static str> {
+        let len = file.metadata().map_err(|_| UNAVAILABLE)?.len();
+        if identity(file)? != self.identity || len < bytes || (len != bytes && !allow_tail) {
+            return Err(UNAVAILABLE);
+        }
+        let mut digest = hasher();
+        let mut buf = vec![0; 64 * 1024];
+        let mut remaining = bytes;
+        while remaining != 0 {
+            let n = remaining.min(buf.len() as u64) as usize;
+            file.read_exact(&mut buf[..n]).map_err(|_| UNAVAILABLE)?;
+            digest.update(&buf[..n]);
+            remaining -= n as u64;
+        }
+        if digest.clone().finish().as_ref() != self.digest {
+            return Err(UNAVAILABLE);
+        }
+        Ok(digest)
+    }
+    // Startup inspection is read-only. A publication receipt may point to
+    // either the original partial or the recorded final name after a crash.
+    pub(super) fn inspect(&self, folder: &Path, final_name: Option<&str>, bytes: u64) -> bool {
+        let Ok(dir) = folder.canonicalize() else {
+            return false;
+        };
+        if self.path.parent() != Some(dir.as_path()) {
+            return false;
+        }
+        let path = match final_name {
+            Some(name) if validate(name).is_ok() => dir.join(name),
+            Some(_) => return false,
+            None => self.path.clone(),
+        };
+        OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .is_ok_and(|mut f| {
+                self.verify_prefix(&mut f, bytes, final_name.is_none() && self.allow_tail)
+                    .is_ok()
+            })
+    }
     pub fn available(&self, folder: &Path, bytes: u64) -> bool {
         if folder.canonicalize().ok().as_deref() != self.path.parent() {
             return false;
@@ -167,6 +261,7 @@ impl Partial {
     pub fn checkpoint(&mut self, folder: &Path, offset: u64) -> Result<Stamp, &'static str> {
         self.verify(folder, offset)?;
         let stamp = Stamp {
+            allow_tail: false,
             path: self.path.clone(),
             identity: identity(self.writer.get_ref())?,
             digest: self
@@ -196,30 +291,14 @@ impl Partial {
         {
             return Err(UNAVAILABLE);
         }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .map_err(|_| UNAVAILABLE)?;
-        if identity(&file)? != stamp.identity
-            || file.metadata().map_err(|_| UNAVAILABLE)?.len() != offset
-        {
-            return Err(UNAVAILABLE);
-        }
-        let mut digest = hasher();
-        let mut buf = vec![0; 64 * 1024];
-        loop {
-            let n = file.read(&mut buf).map_err(|_| UNAVAILABLE)?;
-            if n == 0 {
-                break;
-            }
-            digest.update(&buf[..n]);
-        }
-        if digest.clone().finish().as_ref() != stamp.digest {
-            return Err(UNAVAILABLE);
+        let mut file = stamp.open_exclusive().map_err(|_| UNAVAILABLE)?;
+        let digest = stamp.verify_prefix(&mut file, offset, stamp.allow_tail)?;
+        // Only the verified original handle can be shortened. A failed hash,
+        // substituted link, different file ID or short file never reaches here.
+        if file.metadata().map_err(|_| UNAVAILABLE)?.len() != offset {
+            file.set_len(offset)
+                .and_then(|_| file.sync_all())
+                .map_err(|_| UNAVAILABLE)?;
         }
         let item = Self {
             writer: BufWriter::with_capacity(0, file),
@@ -234,6 +313,9 @@ impl Partial {
         Ok(item)
     }
 
+    pub fn remember_digest(&mut self) {
+        self.parked_digest = Some(self.digest.clone());
+    }
     pub fn park(&mut self, bytes: u64) -> Result<(), &'static str> {
         self.finish_writes(bytes)?;
         self.parked_digest = Some(self.digest.clone());
@@ -246,6 +328,9 @@ impl Partial {
             self.digest = old.clone();
         }
         let file = self.writer.get_mut();
+        if file.metadata().map_err(|_| UNAVAILABLE)?.len() < offset {
+            return Err(UNAVAILABLE);
+        }
         file.set_len(offset)
             .and_then(|_| file.seek(SeekFrom::Start(offset)))
             .map_err(|_| UNAVAILABLE)?;
@@ -310,32 +395,39 @@ impl Partial {
 
     pub fn publish(&mut self, name: &str) -> Result<String, &'static str> {
         validate(name)?;
-        let (stem, suffix) = name
-            .rfind('.')
-            .filter(|&i| i > 0)
-            .map_or((name, ""), |i| name.split_at(i));
         for n in 0..10_000 {
-            let candidate = if n == 0 {
-                name.to_owned()
-            } else {
-                format!("{stem} ({n}){suffix}")
-            };
-            match rename_exclusive(self.writer.get_ref(), &self.folder.join(&candidate)) {
-                Ok(()) => {
-                    self.finalized = true;
-                    return Ok(candidate);
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(explain(
-                        e,
-                        "Cannot finalize the file. Check the folder and retry.",
-                    ));
-                }
+            let candidate = candidate(name, n);
+            if self.try_publish(&candidate)? {
+                return Ok(candidate);
             }
         }
         Err("Too many files with this name. Choose another filename.")
     }
+    pub fn try_publish(&mut self, candidate: &str) -> Result<bool, &'static str> {
+        validate(candidate)?;
+        match rename_exclusive(self.writer.get_ref(), &self.folder.join(candidate)) {
+            Ok(()) => {
+                self.finalized = true;
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(explain(
+                e,
+                "Cannot finalize the file. Check the folder and retry.",
+            )),
+        }
+    }
+}
+
+pub fn candidate(name: &str, n: usize) -> String {
+    if n == 0 {
+        return name.to_owned();
+    }
+    let (stem, suffix) = name
+        .rfind('.')
+        .filter(|&i| i > 0)
+        .map_or((name, ""), |i| name.split_at(i));
+    format!("{stem} ({n}){suffix}")
 }
 
 impl Drop for Partial {
@@ -381,6 +473,19 @@ fn rename_exclusive(file: &File, to: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reject_reparse_and_multiple_links_before_using_a_file_id() {
+        let mut info = BY_HANDLE_FILE_INFORMATION {
+            nNumberOfLinks: 1,
+            ..Default::default()
+        };
+        assert!(checked_identity(&info).is_ok());
+        info.nNumberOfLinks = 2;
+        assert!(checked_identity(&info).is_err());
+        info.nNumberOfLinks = 1;
+        info.dwFileAttributes = FILE_ATTRIBUTE_REPARSE_POINT;
+        assert!(checked_identity(&info).is_err());
+    }
     struct FullDisk;
     impl Write for FullDisk {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {

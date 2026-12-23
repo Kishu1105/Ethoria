@@ -1,5 +1,5 @@
 //! Only a validated, single, identity-encoded suffix may extend a partial file.
-use super::{PauseReason, client::network_error};
+use super::{PauseReason, retry::Backoff};
 use reqwest::{
     Client, Response, StatusCode, Url,
     header::{self, HeaderMap, HeaderName, HeaderValue},
@@ -148,11 +148,77 @@ impl Resource {
             PauseReason::Restart(NO_VALIDATOR)
         }
     }
+    // ETags are scoped to a resource. For a refreshed signed link require
+    // the same origin/path AND compare the entire already-downloaded prefix.
+    // This probe cannot write to disk or mutate the original resource.
+    pub async fn replacement(
+        &self,
+        client: &Client,
+        url: &Url,
+        offset: u64,
+        total: Option<u64>,
+        digest: &[u8; 32],
+        retry: &mut Backoff,
+    ) -> Result<Self, &'static str> {
+        const REFUSED: &str =
+            "Cannot verify this link. Keep the partial or download a separate copy.";
+        let Some(Validator::Tag(tag)) = &self.validator else {
+            return Err(REFUSED);
+        };
+        let total = total.ok_or(REFUSED)?;
+        if url.origin() != self.url.origin()
+            || url.path() != self.url.path()
+            || offset == 0
+            || offset >= total
+        {
+            return Err(REFUSED);
+        }
+        let mut response = client
+            .get(url.clone())
+            .header(header::ACCEPT_ENCODING, "identity")
+            .header(header::RANGE, format!("bytes=0-{}", offset - 1))
+            .header(header::IF_RANGE, tag.clone())
+            .send()
+            .await
+            .map_err(|_| REFUSED)?;
+        retry.response(&response);
+        let h = response.headers();
+        let range = format!("bytes 0-{}/{total}", offset - 1);
+        if response.status() != StatusCode::PARTIAL_CONTENT
+            || response.url() != url
+            || one(h, header::CONTENT_RANGE).is_none_or(|v| v.as_bytes() != range.as_bytes())
+            || one(h, header::ETAG) != Some(tag)
+            || !compatible(h)
+            || response.content_length().is_some_and(|n| n != offset)
+            || (h.contains_key(header::CONTENT_LENGTH)
+                && one(h, header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(decimal)
+                    != Some(offset))
+            || (self.modified.is_some()
+                && h.contains_key(header::LAST_MODIFIED)
+                && one(h, header::LAST_MODIFIED) != self.modified.as_ref())
+        {
+            return Err(REFUSED);
+        }
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut left = offset;
+        while let Some(bytes) = response.chunk().await.map_err(|_| REFUSED)? {
+            left = left.checked_sub(bytes.len() as u64).ok_or(REFUSED)?;
+            hash.update(&bytes);
+        }
+        if left != 0 || hash.finish().as_ref() != digest {
+            return Err(REFUSED);
+        }
+        Ok(Self::from_response(&response))
+    }
+
     pub async fn resume(
         &self,
         client: &Client,
         offset: u64,
         expected: Option<u64>,
+        retry: &mut Backoff,
     ) -> Result<(Response, u64), PauseReason> {
         use PauseReason::{Restart, Retry};
         let validator = self.validator.as_ref().ok_or(Restart(NO_VALIDATOR))?;
@@ -165,7 +231,8 @@ impl Resource {
             .header(header::IF_RANGE, validator.value().clone())
             .send()
             .await
-            .map_err(|e| Retry(network_error(&e)))?;
+            .map_err(|e| Retry(retry.network(&e)))?;
+        retry.response(&response);
         let headers = response.headers();
         let range = one(headers, header::CONTENT_RANGE).and_then(|v| v.to_str().ok());
         match response.status() {
@@ -188,7 +255,10 @@ impl Resource {
                     },
                 ));
             }
-            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::GONE => {
+                return Err(Retry("Link expired or access denied. Try Replace URL."));
+            }
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS | StatusCode::TOO_EARLY => {
                 return Err(Retry("The server is busy. Try Resume again later."));
             }
             code if code.is_server_error() => {
@@ -210,16 +280,7 @@ impl Resource {
         {
             return Err(Restart(CHANGED));
         }
-        if headers
-            .get_all(header::CONTENT_ENCODING)
-            .iter()
-            .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
-            || headers.get_all(header::CONTENT_TYPE).iter().any(|v| {
-                v.to_str().map_or(true, |kind| {
-                    kind.trim().to_ascii_lowercase().starts_with("multipart/")
-                })
-            })
-        {
+        if !compatible(headers) {
             return Err(Restart(UNSAFE));
         }
         let total = range
@@ -238,4 +299,14 @@ impl Resource {
         }
         Ok((response, total))
     }
+}
+fn compatible(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .all(|v| v.as_bytes().eq_ignore_ascii_case(b"identity"))
+        && headers.get_all(header::CONTENT_TYPE).iter().all(|v| {
+            v.to_str()
+                .is_ok_and(|kind| !kind.trim().to_ascii_lowercase().starts_with("multipart/"))
+        })
 }

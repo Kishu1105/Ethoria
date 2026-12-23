@@ -5,6 +5,7 @@ pub mod progress;
 mod range;
 #[cfg(test)]
 mod resume_tests;
+mod retry;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -16,10 +17,23 @@ use crate::{
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Receipt {
     stamp: storage::Stamp,
+    #[serde(default)]
+    pub sealed: bool,
     pub offset: u64,
     remote: range::Remote,
 }
 impl Receipt {
+    pub fn blocked(&self, folder: &std::path::Path, name: &str) -> bool {
+        self.stamp.blocked(folder, self.sealed.then_some(name))
+    }
+
+    pub fn streaming(&self) -> bool {
+        self.stamp.allow_tail
+    }
+
+    pub fn verified(&self, folder: &std::path::Path, final_name: Option<&str>) -> bool {
+        self.stamp.inspect(folder, final_name, self.offset)
+    }
     pub fn available(&self, folder: &std::path::Path) -> bool {
         self.stamp.available(folder, self.offset)
     }
@@ -50,6 +64,10 @@ impl Request {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PauseReason {
     Ready,
+    Recovered,
+    Finish,
+    Start,
+    Unavailable,
     Retry(&'static str),
     Restart(&'static str),
 }
@@ -61,6 +79,9 @@ pub enum Status {
     Pausing,
     Paused(PauseReason),
     Resuming,
+    Verifying,
+    Waiting(u64, bool),
+    Finalizing,
     Discarding,
     Cancelling,
     Cancelled,
@@ -80,6 +101,9 @@ impl Status {
                 | Self::Downloading
                 | Self::Cancelling
                 | Self::Resuming
+                | Self::Verifying
+                | Self::Waiting(..)
+                | Self::Finalizing
                 | Self::Pausing
         )
     }
@@ -87,6 +111,8 @@ impl Status {
 
 #[derive(Clone)]
 pub struct Snapshot {
+    pub source: Option<Url>,
+    pub not_before: u64,
     pub receipt: Option<std::sync::Arc<Receipt>>,
     pub persistent: bool,
     pub can_pause_exit: bool,
@@ -96,9 +122,16 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub fn server_wait(&self) -> u64 {
+        self.not_before
+            .saturating_sub(retry::now_ms())
+            .div_ceil(1000)
+    }
     fn new(request: &Request) -> Self {
         Self {
             receipt: None,
+            source: None,
+            not_before: 0,
             persistent: false,
             can_pause_exit: false,
             name: request.initial_name(),
@@ -152,6 +185,29 @@ impl Library {
     pub fn saving(&self) -> bool {
         self.journal.as_ref().is_some_and(Journal::busy)
     }
+    pub fn recoveries(&self) -> usize {
+        let hidden = self.journal.as_ref().map_or(0, |j| j.remaining.recoverable);
+        hidden
+            + self
+                .records
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.current.status,
+                        Status::Paused(
+                            PauseReason::Recovered
+                                | PauseReason::Finish
+                                | PauseReason::Unavailable
+                                | PauseReason::Start
+                        )
+                    ) || (matches!(r.current.status, Status::Paused(_))
+                        && r.current
+                            .receipt
+                            .as_ref()
+                            .is_some_and(|v| v.streaming() || v.sealed))
+                })
+                .count()
+    }
     pub fn more(&self) -> bool {
         self.journal.as_ref().is_some_and(|j| j.remaining.total > 0)
     }
@@ -193,13 +249,15 @@ impl Library {
             .find(|r| r.id == id && matches!(r.current.status, Status::Unsaved(_)))
         {
             r.current.status = Status::Pausing;
-            self.active = self.engine.submit(r);
+            self.active = self
+                .engine
+                .submit(r, self.journal.as_ref().map(Journal::writer), None);
         }
     }
     pub fn can_pause_exit(&self) -> bool {
         self.journal.is_some()
             && self.records.iter().any(|r| {
-                r.current.status == Status::Downloading
+                matches!(r.current.status, Status::Downloading | Status::Waiting(..))
                     && r.current.progress.bytes > 0
                     && r.current.can_pause_exit
             })
@@ -217,12 +275,21 @@ impl Library {
             }
         }
     }
-    fn submit(&mut self, mut record: Record) {
+    fn submit(&mut self, record: Record) {
+        self.submit_with(record, None)
+    }
+    fn submit_with(&mut self, mut record: Record, replacement: Option<Url>) {
         let id = record.id;
         record.current.persistent = self.journal.is_some();
-        self.active = self.engine.submit(&mut record);
+        self.active = self.engine.submit(
+            &mut record,
+            self.journal.as_ref().map(Journal::writer),
+            replacement,
+        );
         self.records.insert(0, record);
-        self.persist(id);
+        if self.active.is_none() {
+            self.persist(id)
+        }
     }
     fn poll_history(&mut self) {
         let Some(j) = &mut self.journal else { return };
@@ -280,11 +347,13 @@ impl Library {
         true
     }
     pub fn retry(&mut self, id: u64) {
-        if self.active() {
+        if self.active() || self.journal.as_ref().is_some_and(|j| j.pending(id)) {
             return;
         }
         if let Some(index) = self.records.iter().position(|r| {
-            r.id == id && matches!(r.current.status, Status::Cancelled | Status::Failed(_))
+            r.id == id
+                && r.current.not_before <= retry::now_ms()
+                && matches!(r.current.status, Status::Cancelled | Status::Failed(_))
         }) {
             let mut record = self.records.remove(index);
             record.current = Snapshot::new(&record.request);
@@ -304,7 +373,10 @@ impl Library {
     pub fn pause(&mut self) {
         if let Some(attempt) = &mut self.active
             && let Some(record) = self.records.iter_mut().find(|r| r.id == attempt.id)
-            && record.current.status == Status::Downloading
+            && matches!(
+                record.current.status,
+                Status::Downloading | Status::Waiting(..)
+            )
         {
             record.current.status = Status::Pausing;
             record.current.progress.rate = 0;
@@ -312,9 +384,28 @@ impl Library {
         }
     }
 
+    pub fn retry_now(&self) {
+        if let Some(a) = &self.active
+            && self
+                .records
+                .iter()
+                .any(|r| r.id == a.id && matches!(r.current.status, Status::Waiting(_, false)))
+        {
+            a.wake.notify_one()
+        }
+    }
+    pub fn replace_url(&mut self, id: u64, raw: &str) -> bool {
+        let Ok(url) = filename::parse_url(raw) else {
+            return false;
+        };
+        self.continue_with(id, false, Some(url))
+    }
     // A restart is only called after an explicit confirmation in the UI.
     pub fn continue_download(&mut self, id: u64, restart: bool) -> bool {
-        if self.active() {
+        self.continue_with(id, restart, None)
+    }
+    fn continue_with(&mut self, id: u64, restart: bool, replacement: Option<Url>) -> bool {
+        if self.active() || self.journal.as_ref().is_some_and(|j| j.pending(id)) {
             return false;
         }
         let Some(i) = self.records.iter().position(|r| r.id == id) else {
@@ -323,18 +414,30 @@ impl Library {
         let Status::Paused(reason) = self.records[i].current.status else {
             return false;
         };
-        if !restart && matches!(reason, PauseReason::Restart(_)) {
+        let current = &self.records[i].current;
+        if current.not_before > retry::now_ms() {
+            return false;
+        }
+        if replacement.is_some()
+            && current
+                .receipt
+                .as_ref()
+                .is_none_or(|r| r.sealed || !r.resumable())
+        {
+            return false;
+        }
+        if !restart && replacement.is_none() && matches!(reason, PauseReason::Restart(_)) {
             return false;
         }
         let mut record = self.records.remove(i);
-        if restart {
+        if restart || reason == PauseReason::Start {
             let receipt = record.current.receipt.take();
             record.current = Snapshot::new(&record.request);
             record.current.receipt = receipt;
         } else {
             record.current.status = Status::Resuming;
         }
-        self.submit(record);
+        self.submit_with(record, replacement);
         true
     }
 
@@ -357,6 +460,15 @@ impl Library {
             .iter_mut()
             .find(|r| r.id == id && matches!(r.current.status, Status::Paused(_)))
         {
+            if r.current.status == Status::Paused(PauseReason::Start) {
+                r.current.status = Status::Cancelled;
+                if remove {
+                    self.remove(id)
+                } else {
+                    self.persist(id)
+                }
+                return;
+            }
             self.cleanup = self.engine.discard(r, remove);
             r.current.status = if self.cleanup.is_some() {
                 Status::Discarding
@@ -429,6 +541,9 @@ impl Library {
             && attempt.poll(&mut record.current)
         {
             let id = attempt.id;
+            if let Some(source) = record.current.source.take() {
+                record.request.url = source
+            }
             self.active = None;
             self.persist(id);
         }

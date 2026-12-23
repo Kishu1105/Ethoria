@@ -16,6 +16,7 @@ struct Dashboard {
     close_requested: bool,
     close_sent: bool,
     labels: Vec<String>,
+    minimum_size: bool,
 }
 
 impl Dashboard {
@@ -28,7 +29,14 @@ impl Dashboard {
 
     fn frame(&mut self, events: Vec<Event>) -> Duration {
         let mut input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 750.))),
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                if self.minimum_size {
+                    vec2(900., 600.)
+                } else {
+                    vec2(1200., 750.)
+                },
+            )),
             events,
             ..Default::default()
         };
@@ -297,4 +305,94 @@ fn paused_row_counts_idle_filter_remove_warning_and_shutdown() {
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     drop(release);
     server.join().unwrap();
+}
+
+#[test]
+fn retry_wait_and_review_saved_at_minimum_and_default_size() {
+    use crate::{
+        download::{Library, Request, Status},
+        models::DownloadMode,
+        persistence::Journal,
+    };
+    use eframe::egui::Theme;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+        time::Instant,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (j, id) = Journal::start(dir.path().join("history")).unwrap();
+    let mut app = Dashboard::new();
+    app.state.library = Library::restore(j, id);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let step = |app: &mut Dashboard| {
+        assert!(Instant::now() < deadline, "UI did not settle");
+        thread::sleep(Duration::from_millis(10));
+        app.frame(vec![]);
+    };
+    while app.state.library.saving() {
+        step(&mut app)
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/wait.zip", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        for line in BufReader::new(&socket).lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    });
+    assert!(app.state.library.start(Request {
+        url: url.parse().unwrap(),
+        folder: dir.path().into(),
+        edited: None,
+    }));
+    while !matches!(
+        app.state.library.records()[0].current.status,
+        Status::Waiting(_, true)
+    ) {
+        step(&mut app);
+    }
+    server.join().unwrap();
+    assert!(app.labels.iter().any(|s| s.contains("Retrying in")));
+    assert!(
+        !app.labels
+            .iter()
+            .any(|s| s == "Retry now" || s.contains("ETA"))
+    );
+    assert_eq!(app.state.library.rate(), 0);
+    app.click(pos2(1036., 352.));
+    while app.state.library.active() || app.state.library.saving() {
+        step(&mut app)
+    }
+    assert_eq!(app.state.counts().active, 0);
+    assert_eq!(app.state.counts().paused, 1);
+    assert!(app.labels.iter().any(|s| s == "Review saved (1)"));
+    app.minimum_size = true;
+    app.frame(vec![]);
+    app.click(pos2(60., 560.));
+    assert_eq!(app.state.theme, Theme::Light);
+    app.click(pos2(424., 236.));
+    assert_eq!(app.state.mode, DownloadMode::Prism);
+    assert!(app.labels.iter().any(|s| s.starts_with("Wait ")));
+    app.click(pos2(503., 49.));
+    assert_eq!(app.state.category, Category::Paused);
+    app.minimum_size = false;
+    app.frame(vec![]);
+    app.click(pos2(150., 710.));
+    app.click(pos2(316., 259.));
+    assert_eq!(app.state.theme, Theme::Dark);
+    assert_eq!(app.state.mode, DownloadMode::Normal);
+    assert!(!app.state.library.active());
+    app.close_requested = true;
+    while !app.close_sent {
+        step(&mut app)
+    }
 }

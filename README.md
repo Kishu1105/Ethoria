@@ -2,7 +2,7 @@
 
 Ethoria is a native download manager in development for Windows 10 and 11 on x64. It uses Rust 2024 and egui through eframe. The goal is reliable downloads with a responsive interface and low idle resource use.
 
-## Version 0.1.0 · Phase 3B
+## Version 0.1.0 · Phase 3C
 
 Ethoria downloads one direct HTTP or HTTPS file at a time in **Normal** mode. The first launch uses dark theme and Normal mode. Ethoria restores history, theme, mode, destination and window placement on subsequent launches.
 
@@ -18,7 +18,7 @@ Ethoria downloads one direct HTTP or HTTPS file at a time in **Normal** mode. Th
 8. Choose **Resume** on a paused row to request only the remaining bytes. If the server cannot safely resume, **Restart** asks before discarding progress and downloading again. A temporary interruption can leave a resumable record.
 9. **Cancel** discards unfinished data. **Retry** starts a cancelled or failed transfer from byte zero. Removing a paused row requires confirmation.
 
-**Wait for Paused before closing.** A saved pause survives normal shutdown. When the server advertises ranges and has a safe validator, you can also select **Pause and exit** during a transfer. Resume is always manual and requires a new server check. Cancelling the active download leaves other paused downloads intact.
+**Wait for Paused before closing.** A saved pause survives normal shutdown. When the server advertises ranges and has a safe validator, you can also select **Pause and exit** during a transfer. After relaunch, resume is manual and requires a new server check. Cancelling the active download leaves other paused downloads intact.
 
 **Clear…** removes completed history after confirmation. You can include failed and cancelled entries. Downloaded files remain on disk. Missing files can be downloaded again as fresh copies.
 
@@ -26,16 +26,25 @@ Click the folder icon on a completed row to open its directory. Ethoria never la
 
 Use **Ctrl+F** to search filenames without regard to case and **Esc** to close search or dismiss the draft. Search combines with the selected category. ZIP is separate from Archives. Unrecognized extensions remain under **All Downloads**. **Paused** shows retained downloads. Switch themes at the bottom of the sidebar.
 
+### Recover an interrupted file
+
+- While Ethoria is open, temporary network errors and selected server errors can trigger up to five retries per user-started attempt. Delays start around 2, 5, 10, 20 and 40 seconds, with up to 255 ms of jitter. A server's longer `Retry-After` delay takes priority. You can pause or cancel the wait. **Retry now** is available when the server allows it. Small bursts of progress do not reset this limit.
+- After an unexpected exit, Ethoria checks saved transfers in the background. It makes no download requests on startup. Use **Review saved** or **Paused** and choose **Resume** to continue a verified transfer. **Finish** publishes an already downloaded file without contacting the server. Reconnect an unavailable drive or release a file lock before choosing **Retry**.
+- If a signed link expires, use **Replace URL** on an eligible saved row. Ethoria accepts a renewed link only for the same origin and path with a matching strong ETag and total length. It downloads the saved prefix again to compare SHA-256 before requesting the remaining bytes. This extra check costs bandwidth. A different host or path requires a separate download. Keep the original partial until you decide what to do.
+- A damaged, missing or unverified partial cannot be resumed. Check the destination first. Choose **Restart** only if you want to begin again. Ethoria saves the request before connecting. It then saves the exclusive file identity and a zero-byte checkpoint before writing any response bytes. A crash before the first progress checkpoint requires a confirmed restart. If creation was interrupted before the identity was recorded, an empty partial may remain. Ethoria leaves unverified files alone.
+
 ### How transfers work
 
 - A background worker starts on the first transfer. It reuses one single-thread Tokio runtime and one Reqwest client with Rustls certificate checks. GET follows up to ten redirects and refuses HTTPS downgrades. The connection timeout is 15 seconds and the read timeout is 30 seconds. There is no whole-file time limit.
 - Each attempt has its own cancellation signal and a channel holding only the latest progress snapshot. The UI samples active transfers about five times per second. Once idle it waits for events.
 - The worker streams the response through a 256 KiB write buffer to an exclusively created `.part` file beside the destination. It requests unencoded bytes, checks any known length, flushes, syncs and verifies the stored byte count before renaming. Length checks alone cannot verify the source or detect every corruption. With no length or framing, an early clean disconnect can look like a complete response.
+- With new data, the worker checkpoints after about 5 seconds or 8 MiB, whichever comes first. It flushes and synchronizes the file, verifies identity and length, then waits for a SQLite transaction to record the offset, timestamp, protected source and incremental SHA-256 digest. Pause and controlled pause-and-exit save progress immediately. A failed transaction leaves the last committed checkpoint in force.
+- During recovery, Windows file identity, path, length and the digest of the entire committed prefix must match. Inspection leaves the file untouched. On explicit recovery Ethoria rechecks the exclusive handle before discarding any uncommitted tail. A verified end of response and intended final name are committed before rename. If Ethoria exits after rename, it verifies the published file before reconciling its history.
 - Pausing drops the response, syncs and checks the file and releases the write buffer. The worker retains the exclusive Windows handle. Before resuming it compares the requested directory, file identity, length and write position. On a later launch Ethoria reopens the saved partial exclusively and checks its Windows file identity, length and SHA-256 digest before reuse or deletion.
 - Resume uses a single open-ended byte range with If-Range. A strong ETag takes priority. With no ETag, Ethoria accepts a Last-Modified timestamp only when the server Date is at least 60 seconds later. A resumed response must be a matching, single, identity-encoded 206 suffix ending at the verified total. Ethoria requires the validator to be repeated. A full response, rejected range or changed resource cannot be appended.
 - Existing files are preserved. Conflicts use numbered names such as `example (1).zip`. On cancellation or an unrecoverable initial failure, the worker requests deletion through its own partial file handle. A forced exit, system crash or Windows cleanup error may leave a partial file. Ethoria never scans for other partial files to delete.
 - SQLite is bundled. Ethoria stores history in `%LOCALAPPDATA%\Ethoria\ethoria.db` and loads 64 records per page. Only one instance can use the database. Windows current-user DPAPI protects source URLs, paths and resume details. Display names, sizes, states and timestamps remain readable. If a source cannot be unlocked, supply a new URL for a fresh copy.
-- For storage errors, check disk space and permissions and retry. If history is damaged, close Ethoria and preserve the entire data directory before restoring a trusted backup. Interrupted transfers are never automatically resumed.
+- For storage errors, check disk space and permissions and retry. If history is damaged, close Ethoria and preserve the entire data directory before restoring a trusted backup. Ethoria does not repeatedly retry storage errors.
 
 ## Build from source
 
@@ -69,7 +78,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Set the process environment variable `ETHORIA_BENCH_DIR` to an existing scratch directory to relocate the 100 MiB integrity test. By default it uses the system temporary directory. The test pauses five times and verifies each byte after resuming. The automated tests use temporary folders, local Rust HTTP servers on loopback and headless egui input. They need no public internet connection once dependencies are cached. For a separate HTTPS smoke test, download a small trusted file into an empty test folder and compare its SHA-256 hash with an independently obtained copy using PowerShell's `Get-FileHash`.
+Set the process environment variable `ETHORIA_BENCH_DIR` to an existing scratch directory to relocate the large transfer tests. By default they use the system temporary directory. Separate 100 MiB tests cover repeated pauses, connection loss with server delays and two forced terminations of isolated child test processes. They compare every byte after recovery. These tests do not simulate a physical loss of power. The automated tests use temporary folders, local Rust HTTP servers on loopback and headless egui input. They need no public internet connection once dependencies are cached. For a separate HTTPS smoke test, download a small trusted file into an empty test folder and compare its SHA-256 hash with an independently obtained copy using PowerShell's `Get-FileHash`.
 
 ## Project structure
 
@@ -82,6 +91,8 @@ Set the process environment variable `ETHORIA_BENCH_DIR` to an existing scratch 
 | `src/folders.rs` | Background Windows folder lookup, selection and Explorer actions |
 | `src/download/mod.rs` | Session records, identifiers, status and user commands |
 | `src/download/engine.rs`, `client.rs` | Worker, cancellation, HTTP policy and error translation |
+| `src/download/engine/transfer.rs`, `retry.rs` | Checkpoints, finalization, retry limits and server delays |
+| `src/download/recovery_tests.rs` | Isolated process termination, network loss, storage recovery and integrity tests |
 | `src/download/filename.rs`, `storage.rs` | URL and filename validation, exclusive writes and publication |
 | `src/download/range.rs`, `resume_tests.rs` | HTTP validator and range checks, pause and integrity tests |
 | `src/download/progress.rs`, `tests.rs` | Speed, ETA, formatting and local HTTP integration tests |
@@ -97,6 +108,6 @@ Set the process environment variable `ETHORIA_BENCH_DIR` to an existing scratch 
 
 ## Planned work
 
-The library currently permits one active attempt. Future scheduling can track multiple attempts by record ID while retaining separate progress and cancellation channels. Crash recovery, scheduling, bandwidth controls, browser integration and adaptive Prism segmentation remain future work.
+The library currently permits one active attempt. Future scheduling can track multiple attempts by record ID while retaining separate progress and cancellation channels. Scheduling, bandwidth controls, browser integration and adaptive Prism segmentation remain future work.
 
 No software license has been selected.

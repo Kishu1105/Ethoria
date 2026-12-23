@@ -25,7 +25,11 @@ fn redirect(from: &Url, location: &str) -> Result<Url, &'static str> {
     Ok(next)
 }
 
-pub async fn get(client: &Client, original: &Url) -> Result<Response, &'static str> {
+pub async fn get(
+    client: &Client,
+    original: &Url,
+    retry: &mut super::retry::Backoff,
+) -> Result<Response, &'static str> {
     let mut url = original.clone();
     for _ in 0..=10 {
         let response = client
@@ -33,7 +37,7 @@ pub async fn get(client: &Client, original: &Url) -> Result<Response, &'static s
             .header(header::ACCEPT_ENCODING, "identity")
             .send()
             .await
-            .map_err(|e| network_error(&e))?;
+            .map_err(|e| retry.network(&e))?;
         let code = response.status();
         if matches!(code.as_u16(), 301 | 302 | 303 | 307 | 308) {
             let target = response
@@ -50,6 +54,7 @@ pub async fn get(client: &Client, original: &Url) -> Result<Response, &'static s
             return Err("The server sent only part of the file.");
         }
         if !code.is_success() {
+            retry.response(&response);
             return Err(match code.as_u16() {
                 403 => "HTTP 403 — Access denied.",
                 404 => "HTTP 404 — File not found.",
@@ -72,6 +77,7 @@ pub async fn get(client: &Client, original: &Url) -> Result<Response, &'static s
 }
 
 // Only these fixed descriptions reach the UI. Never forward the URL or error chain.
+pub const TLS_ERROR: &str = "HTTPS failed. Check the server’s TLS certificate.";
 pub fn network_error(err: &reqwest::Error) -> &'static str {
     if err.is_timeout() {
         return "The connection timed out. Check the network and retry.";
@@ -80,7 +86,7 @@ pub fn network_error(err: &reqwest::Error) -> &'static str {
     while let Some(cause) = source {
         let description = cause.to_string().to_ascii_lowercase();
         if description.contains("certificate") || description.contains("tls") {
-            return "HTTPS failed. Check the server’s TLS certificate.";
+            return TLS_ERROR;
         }
         if description.contains("dns")
             || description.contains("lookup address")

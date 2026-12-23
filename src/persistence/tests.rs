@@ -16,6 +16,8 @@ fn sample(dir: &Path, id: u64, status: Status) -> Record {
         },
         current: Snapshot {
             persistent: true,
+            source: None,
+            not_before: 0,
             can_pause_exit: false,
             receipt: None,
             name: "test.zip".into(),

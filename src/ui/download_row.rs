@@ -17,6 +17,8 @@ use eframe::egui::{Align2, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, pos2,
 
 enum Command {
     Pause,
+    RetryNow,
+    Replace(u64),
     Resume(u64),
     Restart(u64),
     Discard(u64),
@@ -127,6 +129,8 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
                 });
             }
         }
+        Some(Command::RetryNow) => state.library.retry_now(),
+        Some(Command::Replace(id)) => state.replacement = Some((id, String::new())),
         Some(Command::Pause) => state.library.pause(),
         Some(Command::Resume(id)) => continue_download(state, id, false),
         Some(Command::Restart(_)) if state.library.active() => {
@@ -193,8 +197,12 @@ fn row(ui: &Ui, rect: Rect, record: &Record, colors: Palette) -> Option<Command>
 
     let active = current.status.active() || current.status == Status::Discarding;
     let paused = matches!(current.status, Status::Paused(_));
+    let server_wait = current.server_wait();
+    let waiting = matches!(current.status, Status::Waiting(..));
     let end = right
-        - if paused {
+        - if waiting {
+            244.
+        } else if paused {
             222.
         } else if matches!(current.status, Status::Completed | Status::Missing) {
             180.
@@ -280,30 +288,86 @@ fn row(ui: &Ui, rect: Rect, record: &Record, colors: Palette) -> Option<Command>
         status => {
             if matches!(
                 status,
-                Status::Connecting | Status::Downloading | Status::Resuming
+                Status::Connecting
+                    | Status::Downloading
+                    | Status::Resuming
+                    | Status::Verifying
+                    | Status::Waiting(..)
             ) && components::action(ui, action, "Cancel", None, false, colors)
             {
                 command = Some(Command::Cancel)
             }
             let icon = Rect::from_center_size(pos2(right - 126., top + 41.), vec2(34., 34.));
-            if status == Status::Downloading
+            if matches!(status, Status::Waiting(_, false))
+                && components::action(
+                    ui,
+                    action.translate(vec2(-148., 0.)),
+                    "Retry now",
+                    None,
+                    false,
+                    colors,
+                )
+            {
+                command = Some(Command::RetryNow)
+            }
+            if (status == Status::Downloading || waiting)
                 && components::icon_button(ui, icon, "Pause download", Icon::Pause, colors)
             {
                 command = Some(Command::Pause)
             }
             if let Status::Paused(reason) = status {
-                let resume = Rect::from_min_size(pos2(right - 214., top + 24.), vec2(97., 34.));
-                if matches!(reason, PauseReason::Restart(_)) {
+                let replace = current
+                    .receipt
+                    .as_ref()
+                    .is_some_and(|r| !r.sealed && r.resumable())
+                    && stats.bytes > 0;
+                let y = if replace { top + 6. } else { top + 24. };
+                if replace
+                    && components::action(
+                        ui,
+                        Rect::from_min_size(pos2(right - 214., top + 44.), vec2(176., 26.)),
+                        "Replace URL",
+                        None,
+                        false,
+                        colors,
+                    )
+                {
+                    command = Some(Command::Replace(record.id))
+                }
+                let resume = Rect::from_min_size(pos2(right - 214., y), vec2(97., 34.));
+                if server_wait > 0 {
+                    p.text(
+                        resume.center(),
+                        Align2::CENTER_CENTER,
+                        format!("Wait {server_wait}s"),
+                        theme::CAPTION,
+                        colors.secondary,
+                    );
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_secs(1));
+                } else if matches!(reason, PauseReason::Restart(_)) {
                     if components::action(ui, resume, "Restart", None, false, colors) {
                         command = Some(Command::Restart(record.id))
                     }
-                } else if components::action(ui, resume, "Resume", Some(Icon::Play), false, colors)
-                {
+                } else if components::action(
+                    ui,
+                    resume,
+                    if reason == PauseReason::Finish {
+                        "Finish"
+                    } else if reason == PauseReason::Unavailable {
+                        "Retry"
+                    } else {
+                        "Resume"
+                    },
+                    Some(Icon::Play),
+                    false,
+                    colors,
+                ) {
                     command = Some(Command::Resume(record.id))
                 }
                 if components::action(
                     ui,
-                    Rect::from_min_size(pos2(right - 110., top + 24.), vec2(72., 34.)),
+                    Rect::from_min_size(pos2(right - 110., y), vec2(72., 34.)),
                     "Cancel",
                     None,
                     false,
@@ -312,6 +376,12 @@ fn row(ui: &Ui, rect: Rect, record: &Record, colors: Palette) -> Option<Command>
                     command = Some(Command::Discard(record.id))
                 }
                 let info = match reason {
+                    PauseReason::Recovered => "Interrupted · Saved data verified. Ready to resume.",
+                    PauseReason::Finish => "Verified · Finish saving without downloading again.",
+                    PauseReason::Start => "Interrupted before any data arrived. Resume to retry.",
+                    PauseReason::Unavailable => {
+                        "Destination unavailable. Reconnect or unlock it and retry."
+                    }
                     PauseReason::Ready if current.persistent => "Saved · Resume when ready.",
                     PauseReason::Ready => "Saved until you exit Ethoria.",
                     PauseReason::Restart(msg) | PauseReason::Retry(msg) => msg,
@@ -357,7 +427,13 @@ fn row(ui: &Ui, rect: Rect, record: &Record, colors: Palette) -> Option<Command>
                     stats.total.map(size).unwrap_or_else(|| "unknown".into())
                 ),
                 Status::Pausing => "Pausing…".into(),
-                Status::Resuming => "Checking saved file…".into(),
+                Status::Resuming => "Requesting remaining bytes…".into(),
+                Status::Verifying => "Verifying downloaded data…".into(),
+                Status::Finalizing => "Finishing file…".into(),
+                Status::Waiting(n, _) => format!(
+                    "Connection lost · Retrying in {n}s · {} saved",
+                    size(stats.bytes)
+                ),
                 Status::Discarding => "Discarding saved file…".into(),
                 Status::Connecting => "Connecting…".into(),
                 Status::Cancelling => "Cancelling…".into(),

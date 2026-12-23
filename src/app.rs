@@ -1,7 +1,8 @@
 use crate::{
-    download::{Library, Request, Status, filename},
+    download::{Library, PauseReason, Request, Status, filename},
     folders::{self, Action},
     models::{Category, DownloadMode},
+    persistence::{Change, Fault, Journal},
     ui,
 };
 use eframe::egui::{self, Theme, ViewportCommand};
@@ -69,6 +70,7 @@ pub enum Exit {
 pub enum Confirm {
     Restart(u64),
     Remove(u64),
+    Clear(bool),
 }
 
 pub struct AppState {
@@ -83,6 +85,9 @@ pub struct AppState {
     pub confirm: Option<Confirm>,
     pub folder_error: Option<&'static str>,
     pub pending: Option<folders::Pending>,
+    pub startup_error: Option<Fault>,
+    changed: Option<Instant>,
+    pub pause_exit: bool,
 }
 
 impl Default for AppState {
@@ -99,6 +104,9 @@ impl Default for AppState {
             confirm: None,
             folder_error: None,
             pending: None,
+            startup_error: None,
+            changed: None,
+            pause_exit: false,
         }
     }
 }
@@ -114,21 +122,24 @@ impl AppState {
         });
     }
     pub fn counts(&self) -> Counts {
+        let hidden = self.library.journal.as_ref().map(|j| &j.remaining);
         Counts {
-            total: self.library.records().len(),
+            total: self.library.records().len() + hidden.map_or(0, |h| h.total),
             completed: self
                 .library
                 .records()
                 .iter()
-                .filter(|r| r.current.status == Status::Completed)
-                .count(),
+                .filter(|r| matches!(r.current.status, Status::Completed | Status::Missing))
+                .count()
+                + hidden.map_or(0, |h| h.completed),
             active: usize::from(self.library.active()),
             paused: self
                 .library
                 .records()
                 .iter()
                 .filter(|r| matches!(r.current.status, Status::Paused(_)))
-                .count(),
+                .count()
+                + hidden.map_or(0, |h| h.paused),
         }
     }
     pub fn folder_action(&mut self, action: Action, ctx: &egui::Context) {
@@ -161,9 +172,112 @@ impl AppState {
         self.pending = None;
     }
 
+    fn save_preferences(&mut self, ctx: &egui::Context, closing: bool) {
+        let Some(j) = self.library.journal.as_mut() else {
+            return;
+        };
+        let mut prefs = j.prefs.clone();
+        prefs.light = self.theme == Theme::Light;
+        prefs.prism = self.mode == DownloadMode::Prism;
+        prefs.destination.clone_from(&self.destination);
+        ctx.input(|i| {
+            let v = i.viewport();
+            if v.minimized == Some(true) {
+                return;
+            }
+            if let Some(max) = v.maximized {
+                prefs.maximized = max
+            }
+            if !prefs.maximized
+                && let Some(inner) = v.inner_rect
+                && inner.width() >= 900.
+                && inner.height() >= 600.
+            {
+                prefs.size = Some(inner.size().into());
+                prefs.position = v.outer_rect.map(|rect| rect.min.into());
+            }
+        });
+        if j.prefs != prefs && j.error.is_none() {
+            let since = self.changed.get_or_insert_with(Instant::now);
+            if closing || (since.elapsed() >= Duration::from_millis(500) && !j.busy()) {
+                j.prefs = prefs.clone();
+                j.push(Change::Prefs(prefs));
+                self.changed = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(500))
+            }
+        }
+    }
     pub(crate) fn update(&mut self, ctx: &egui::Context) {
         self.poll_folder();
         self.library.poll();
+        if self.library.journal.is_some() {
+            if matches!(self.exit, Exit::Force) {
+                return;
+            }
+            let closing = ctx.input(|i| i.viewport().close_requested());
+            if closing {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                if matches!(self.exit, Exit::Open) {
+                    self.exit = if self.library.active() {
+                        Exit::Confirm
+                    } else {
+                        Exit::Waiting(Instant::now())
+                    };
+                }
+            }
+            if self.library.unsaved().is_some() {
+                self.exit = Exit::Open;
+                self.pause_exit = false;
+                return;
+            }
+            if let Some(j) = self.library.journal.as_mut() {
+                if j.invalid {
+                    self.folder_error =
+                        Some("Some invalid history entries were skipped and preserved.");
+                    j.invalid = false
+                }
+                if j.error.is_some() {
+                    self.exit = Exit::Open;
+                    self.pause_exit = false;
+                    return;
+                }
+            }
+            self.save_preferences(ctx, closing || matches!(self.exit, Exit::Waiting(_)));
+            if self.library.saving() || self.library.cleaning() {
+                ctx.request_repaint_after(Duration::from_millis(30))
+            }
+            if self.library.active() {
+                ctx.request_repaint_after(Duration::from_millis(200))
+            } else if matches!(self.exit, Exit::Confirm) {
+                self.exit = Exit::Open
+            } else if matches!(self.exit, Exit::Waiting(_))
+                && !self.library.cleaning()
+                && !self.library.saving()
+            {
+                if self.pause_exit
+                    && self.library.records().first().is_some_and(|r| {
+                        !matches!(
+                            r.current.status,
+                            Status::Paused(PauseReason::Ready) | Status::Completed
+                        )
+                    })
+                {
+                    self.exit = Exit::Open;
+                    self.pause_exit = false;
+                    self.folder_error =
+                        Some("Could not safely pause. Check the download before exiting.");
+                } else {
+                    if closing {
+                        ctx.request_repaint();
+                    } else {
+                        self.exit = Exit::Force;
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                }
+            }
+            return;
+        }
         if matches!(self.exit, Exit::Waiting(_)) {
             self.library.discard_all();
         }
@@ -195,10 +309,33 @@ pub struct Ethoria {
     waveform: ui::Waveform,
 }
 impl Ethoria {
-    pub fn new(ctx: &egui::Context, fonts: egui::FontDefinitions) -> Self {
+    pub fn new(
+        ctx: &egui::Context,
+        fonts: egui::FontDefinitions,
+        startup: Result<(Journal, u64), Fault>,
+    ) -> Self {
         let mut state = AppState::default();
+        match startup {
+            Ok((j, id)) => {
+                if j.prefs.light {
+                    state.theme = Theme::Light
+                }
+                if j.prefs.prism {
+                    state.mode = DownloadMode::Prism
+                }
+                state.destination = j.prefs.destination.clone();
+                if state.destination.is_none() {
+                    state.folder_action(Action::Lookup, ctx)
+                }
+                if j.prefs.fallback {
+                    state.folder_error =
+                        Some("Last folder unavailable. Using Windows Downloads if available.")
+                }
+                state.library = Library::restore(j, id);
+            }
+            Err(e) => state.startup_error = Some(e),
+        }
         ui::theme::install(ctx, state.theme, fonts);
-        state.folder_action(Action::Lookup, ctx);
         Self {
             state,
             waveform: ui::Waveform::default(),

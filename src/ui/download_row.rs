@@ -22,6 +22,7 @@ enum Command {
     Discard(u64),
     Cancel,
     Retry(u64),
+    Again(u64),
     Remove(u64),
     Explore(std::path::PathBuf),
 }
@@ -58,7 +59,14 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
             .collect::<Vec<_>>()
     });
     let count = matches.as_ref().map_or(records.len(), Vec::len);
+    let mut next = false;
     if count == 0 {
+        if state.library.more() {
+            state.library.load_more();
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(40));
+            return;
+        }
         ui.painter().text(
             bounds.center(),
             Align2::CENTER_CENTER,
@@ -76,6 +84,7 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show_rows(&mut child, 82., count, |ui, range| {
+            next = range.end >= count;
             for i in range {
                 let record = matches.as_ref().map_or_else(|| &records[i], |rows| rows[i]);
                 let (rect, _) =
@@ -98,6 +107,26 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
         return;
     }
     match command {
+        Some(Command::Again(id)) => {
+            if let Some(r) = records.iter().find(|r| r.id == id) {
+                let known = r.current.status != Status::Locked;
+                state.draft = Some(crate::app::Draft {
+                    url: if known {
+                        r.request.url.to_string()
+                    } else {
+                        String::new()
+                    },
+                    name: r.current.name.clone(),
+                    edited: true,
+                    mode: state.mode,
+                    folder: if known {
+                        Some(r.request.folder.clone())
+                    } else {
+                        state.destination.clone()
+                    },
+                });
+            }
+        }
         Some(Command::Pause) => state.library.pause(),
         Some(Command::Resume(id)) => continue_download(state, id, false),
         Some(Command::Restart(_)) if state.library.active() => {
@@ -135,7 +164,13 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
         Some(Command::Explore(path)) => {
             state.folder_action(folders::Action::Explore(path), ui.ctx())
         }
-        None => return,
+        None => {
+            if next && state.library.more() && !state.library.saving() {
+                state.library.load_more();
+                ui.ctx().request_repaint()
+            }
+            return;
+        }
     }
     ui.ctx().request_repaint();
 }
@@ -158,7 +193,14 @@ fn row(ui: &Ui, rect: Rect, record: &Record, colors: Palette) -> Option<Command>
 
     let active = current.status.active() || current.status == Status::Discarding;
     let paused = matches!(current.status, Status::Paused(_));
-    let end = right - if paused { 222. } else { 138. };
+    let end = right
+        - if paused {
+            222.
+        } else if matches!(current.status, Status::Completed | Status::Missing) {
+            180.
+        } else {
+            138.
+        };
     let title = Rect::from_min_max(pos2(left, top + 9.), pos2(end - 68., top + 36.));
     let path = record.request.folder.join(&current.name);
     components::clipped(
@@ -173,17 +215,51 @@ fn row(ui: &Ui, rect: Rect, record: &Record, colors: Palette) -> Option<Command>
     let action = Rect::from_center_size(pos2(right - 43., top + 41.), vec2(86., 34.));
     let mut command = None;
     let details = match current.status {
-        Status::Completed => {
+        Status::Saving => "Saving pause…".into(),
+        Status::Locked | Status::Interrupted => {
+            let locked = current.status == Status::Locked;
+            if components::action(
+                ui,
+                action.translate(vec2(-39., 0.)),
+                if locked { "New URL" } else { "Again" },
+                None,
+                false,
+                colors,
+            ) {
+                command = Some(Command::Again(record.id))
+            }
+            if locked {
+                "Cannot unlock source. Use a new URL for a fresh download."
+            } else {
+                "Interrupted · Start a new copy. Old partial left untouched."
+            }
+            .into()
+        }
+        Status::Completed | Status::Missing => {
+            if components::action(
+                ui,
+                action.translate(vec2(-77., 0.)),
+                "Again",
+                None,
+                false,
+                colors,
+            ) {
+                command = Some(Command::Again(record.id))
+            }
             if components::icon_button(
                 ui,
-                action.translate(vec2(-35., 0.)),
+                Rect::from_center_size(pos2(right - 53., top + 41.), vec2(34., 34.)),
                 "Open containing folder",
                 Icon::Folder,
                 colors,
             ) {
                 command = Some(Command::Explore(record.request.folder.clone()));
             }
-            format!("Completed   ·   {}", size(stats.bytes))
+            if current.status == Status::Missing {
+                "File missing or unavailable".to_owned()
+            } else {
+                format!("Completed   ·   {}", size(stats.bytes))
+            }
         }
         Status::Cancelled | Status::Failed(_) => {
             if components::action(
@@ -236,6 +312,7 @@ fn row(ui: &Ui, rect: Rect, record: &Record, colors: Palette) -> Option<Command>
                     command = Some(Command::Discard(record.id))
                 }
                 let info = match reason {
+                    PauseReason::Ready if current.persistent => "Saved · Resume when ready.",
                     PauseReason::Ready => "Saved until you exit Ethoria.",
                     PauseReason::Restart(msg) | PauseReason::Retry(msg) => msg,
                 };
@@ -311,6 +388,7 @@ fn row(ui: &Ui, rect: Rect, record: &Record, colors: Palette) -> Option<Command>
     );
     let remove = Rect::from_center_size(pos2(right - 16., top + 41.), vec2(32., 34.));
     if !active
+        && current.status != Status::Saving
         && components::icon_button(
             ui,
             remove,

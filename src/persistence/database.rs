@@ -1,0 +1,330 @@
+use super::{Fault, Preferences, Result, protection};
+use crate::{
+    download::{
+        PauseReason, Receipt, Record, Request, Snapshot, Status, filename, progress::Progress,
+    },
+    models::Category,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const INVALID: Fault =
+    Fault("Invalid history data. The database was preserved. Check a backup before retrying.");
+const PAGE: i64 = 64;
+const SELECT: &str = "SELECT id,name,state,bytes,total,protected FROM downloads WHERE id < ?1 ORDER BY id DESC LIMIT ?2";
+pub struct Database {
+    conn: Connection,
+    _owner: File,
+}
+
+#[derive(Default)]
+pub struct Remaining {
+    pub before: u64,
+    pub total: usize,
+    pub completed: usize,
+    pub paused: usize,
+}
+pub struct Page {
+    pub records: Vec<Record>,
+    pub remaining: Remaining,
+    pub invalid: bool,
+}
+
+// Bind the protected payload to the visible row too. Swapping rows or editing
+// offsets in SQLite must never authorize a different path or a different range.
+#[derive(Serialize, Deserialize)]
+struct Details {
+    id: u64,
+    name: String,
+    state: String,
+    bytes: u64,
+    total: Option<u64>,
+    folder: PathBuf,
+    url: String,
+    edited: Option<String>,
+    receipt: Option<Receipt>,
+}
+
+fn integer(n: u64) -> Result<i64> {
+    i64::try_from(n).map_err(|_| INVALID)
+}
+fn migrate(c: &mut Connection) -> Result<()> {
+    c.busy_timeout(Duration::from_millis(600))?;
+    c.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")?;
+    let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if !(0..=2).contains(&version) {
+        return Err(Fault(
+            "History requires a newer Ethoria version. Your database was left intact.",
+        ));
+    }
+    if version == 0
+        && c.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+            r.get::<_, i64>(0)
+        })? != 0
+    {
+        return Err(INVALID);
+    }
+    if version < 2 {
+        let tx = c.transaction()?;
+        if version == 0 {
+            tx.execute_batch(
+                "CREATE TABLE downloads(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, category TEXT NOT NULL,
+                state TEXT NOT NULL, bytes INTEGER NOT NULL CHECK(bytes>=0), total INTEGER,
+                mode TEXT NOT NULL, protected BLOB NOT NULL, failure TEXT,
+                created INTEGER NOT NULL, updated INTEGER NOT NULL, completed INTEGER
+            ) STRICT;
+            CREATE INDEX by_state ON downloads(state,id);
+            PRAGMA user_version=1;",
+            )?;
+        }
+        tx.prepare(SELECT)?;
+        tx.execute_batch("CREATE TABLE preferences(id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL) STRICT;
+            PRAGMA user_version=2;")?;
+        tx.commit()?;
+    }
+    c.prepare(SELECT)?;
+    Ok(())
+}
+
+impl Database {
+    pub fn open(root: &Path) -> Result<Self> {
+        fs::create_dir_all(root)?;
+        let owner = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("session.lock"))?;
+        owner.try_lock().map_err(|_|Fault("Ethoria is already open or its history is locked. Close the other window and retry."))?;
+        let mut conn = Connection::open(root.join("ethoria.db"))?;
+        migrate(&mut conn)?;
+        Ok(Self {
+            conn,
+            _owner: owner,
+        })
+    }
+    pub fn boot(&self) -> Result<(u64, Preferences)> {
+        let id:i64=self.conn.query_row("SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name='downloads'),0),coalesce(max(id),0)) FROM downloads",[],|r|r.get(0))?;
+        if !(0..i64::MAX - 1).contains(&id) {
+            return Err(INVALID);
+        }
+        let mut prefs: Preferences = match self
+            .conn
+            .query_row("SELECT data FROM preferences WHERE id=1", [], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+            .optional()?
+        {
+            Some(b) => serde_json::from_slice(&protection::unprotect(&b)?).map_err(|_| INVALID)?,
+            None => Preferences::default(),
+        };
+        if prefs
+            .destination
+            .as_ref()
+            .is_some_and(|p| !p.is_absolute() || !p.is_dir())
+        {
+            prefs.destination = None;
+            prefs.fallback = true;
+        }
+        Ok((id as u64, prefs))
+    }
+    pub fn preferences(&self, p: &Preferences) -> Result<()> {
+        let blob = protection::protect(&serde_json::to_vec(p).map_err(|_| INVALID)?)?;
+        self.conn.execute(
+            "INSERT INTO preferences VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+            [blob],
+        )?;
+        Ok(())
+    }
+    pub fn save(&mut self, r: &Record) -> Result<()> {
+        let snap = &r.current;
+        let (state, failure) = match snap.status {
+            Status::Completed => ("completed", None),
+            Status::Failed(msg) => ("failed", Some(msg)),
+            Status::Cancelled => ("cancelled", None),
+            Status::Paused(PauseReason::Restart(msg)) => ("restart", Some(msg)),
+            Status::Paused(_) => ("paused", None),
+            s if s.active() => ("interrupted", None),
+            _ => return Err(INVALID),
+        };
+        if matches!(snap.status, Status::Paused(_))
+            && snap
+                .receipt
+                .as_ref()
+                .is_none_or(|r| r.offset != snap.progress.bytes)
+        {
+            return Err(INVALID);
+        }
+        let details = Details {
+            id: r.id,
+            name: snap.name.clone(),
+            state: state.into(),
+            bytes: snap.progress.bytes,
+            total: snap.progress.total,
+            folder: r.request.folder.clone(),
+            url: r.request.url.to_string(),
+            edited: r.request.edited.clone(),
+            receipt: snap.receipt.as_deref().cloned(),
+        };
+        let blob = protection::protect(&serde_json::to_vec(&details).map_err(|_| INVALID)?)?;
+        let category = Category::from_filename(&snap.name).map_or("Other", Category::label);
+        let tx = self.conn.transaction()?;
+        tx.execute("INSERT INTO downloads(id,name,category,state,bytes,total,mode,protected,failure,created,updated,completed)
+            VALUES(?1,?2,?3,?4,?5,?6,'Normal',?7,?8,unixepoch(),unixepoch(),CASE WHEN ?4='completed' THEN unixepoch() END)
+            ON CONFLICT(id) DO UPDATE SET name=excluded.name, category=excluded.category,state=excluded.state,bytes=excluded.bytes,
+            total=excluded.total,protected=excluded.protected,failure=excluded.failure,updated=excluded.updated,completed=excluded.completed",
+            params![integer(r.id)?,snap.name,category,state,integer(details.bytes)?,details.total.map(integer).transpose()?,blob,failure])?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn delete(&self, id: u64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM downloads WHERE id=?1", [integer(id)?])?;
+        Ok(())
+    }
+    pub fn clear(&self, all: bool) -> Result<()> {
+        self.conn.execute("DELETE FROM downloads WHERE state='completed' OR (?1 AND state IN ('failed','cancelled'))",[all])?;
+        Ok(())
+    }
+
+    pub fn page(&self, before: u64) -> Result<Page> {
+        let mut stmt = self.conn.prepare(SELECT)?;
+        let mut rows = stmt.query(params![integer(before)?, PAGE])?;
+        let mut records = Vec::new();
+        let mut cursor = before;
+        let mut invalid = false;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            if id <= 0 {
+                invalid = true;
+                cursor = 0;
+                break;
+            }
+            cursor = id as u64;
+            match decode(row, cursor) {
+                Ok(r) => records.push(r),
+                Err(_) => invalid = true,
+            }
+        }
+        let remaining = self.conn.query_row(
+            "SELECT count(*),count(*) FILTER(WHERE state='completed'),
+                count(*) FILTER(WHERE state IN ('paused','restart')) FROM downloads WHERE id<?1",
+            [integer(cursor)?],
+            |r| {
+                Ok(Remaining {
+                    before: cursor,
+                    total: r.get::<_, i64>(0)? as usize,
+                    completed: r.get::<_, i64>(1)? as usize,
+                    paused: r.get::<_, i64>(2)? as usize,
+                })
+            },
+        )?;
+        Ok(Page {
+            records,
+            remaining,
+            invalid,
+        })
+    }
+}
+
+fn decode(row: &rusqlite::Row<'_>, id: u64) -> Result<Record> {
+    let name: String = row.get(1)?;
+    filename::validate(&name).map_err(|_| INVALID)?;
+    let state: String = row.get(2)?;
+    let bytes = u64::try_from(row.get::<_, i64>(3)?).map_err(|_| INVALID)?;
+    let total = row
+        .get::<_, Option<i64>>(4)?
+        .map(u64::try_from)
+        .transpose()
+        .map_err(|_| INVALID)?;
+    if total.is_some_and(|t| bytes > t) {
+        return Err(INVALID);
+    }
+    let blob: Vec<u8> = row.get(5)?;
+    let details = protection::unprotect(&blob)
+        .ok()
+        .and_then(|v| serde_json::from_slice::<Details>(&v).ok())
+        .filter(|d| {
+            d.id == id
+                && d.state == state
+                && d.name == name
+                && d.bytes == bytes
+                && d.total == total
+                && d.folder.is_absolute()
+                && d.edited
+                    .as_ref()
+                    .is_none_or(|n| filename::validate(n).is_ok())
+        });
+    let mut snap = Snapshot {
+        persistent: true,
+        can_pause_exit: false,
+        name,
+        progress: Progress {
+            bytes,
+            total,
+            rate: 0,
+        },
+        status: Status::Locked,
+        receipt: None,
+    };
+    let Some(details) = details else {
+        // No path or request taken from a failed authentication.
+        return Ok(Record {
+            id,
+            current: snap,
+            request: Request {
+                url: reqwest::Url::parse("about:blank").map_err(|_| INVALID)?,
+                folder: PathBuf::new(),
+                edited: None,
+            },
+        });
+    };
+    let request = Request {
+        url: filename::parse_url(&details.url).map_err(|_| INVALID)?,
+        folder: details.folder,
+        edited: details.edited,
+    };
+    snap.status = match state.as_str() {
+        "completed" => {
+            if request
+                .folder
+                .join(&snap.name)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == bytes)
+            {
+                Status::Completed
+            } else {
+                Status::Missing
+            }
+        }
+        "cancelled" => Status::Cancelled,
+        "failed" => Status::Failed("Previous attempt failed. Retry to start over."),
+        "paused" | "restart" => {
+            let receipt = details
+                .receipt
+                .filter(|r| r.offset == bytes)
+                .ok_or(INVALID)?;
+            let reason = if !receipt.available(&request.folder) {
+                PauseReason::Restart("Saved file missing or changed. Restart for a new copy.")
+            } else if state == "restart" || !receipt.resumable() {
+                PauseReason::Restart("Safe continuation unavailable. Restart for a new copy.")
+            } else {
+                PauseReason::Ready
+            };
+            snap.receipt = Some(std::sync::Arc::new(receipt));
+            Status::Paused(reason)
+        }
+        _ => Status::Interrupted,
+    };
+    Ok(Record {
+        id,
+        request,
+        current: snap,
+    })
+}

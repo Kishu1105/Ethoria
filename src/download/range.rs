@@ -10,7 +10,15 @@ const CHANGED: &str = "The remote file may have changed. Restart to download the
 const UNSAFE: &str = "The server did not confirm the remaining bytes. Restart is required.";
 const NO_VALIDATOR: &str = "The server supplied no safe file identifier. Restart is required.";
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Remote {
+    url: String,
+    tag: Option<Vec<u8>>,
+    modified: Option<Vec<u8>>,
+    date: Option<Vec<u8>>,
+}
 pub struct Resource {
+    date: Option<HeaderValue>,
     url: Url,
     validator: Option<Validator>,
     modified: Option<HeaderValue>,
@@ -94,9 +102,44 @@ impl Resource {
     pub fn from_response(response: &Response) -> Self {
         Self {
             url: response.url().clone(),
+            date: one(response.headers(), header::DATE).cloned(),
             validator: Validator::read(response.headers()),
             modified: one(response.headers(), header::LAST_MODIFIED).cloned(),
         }
+    }
+    pub fn export(&self) -> Remote {
+        let bytes = |h: &HeaderValue| h.as_bytes().to_vec();
+        Remote {
+            url: self.url.to_string(),
+            tag: match &self.validator {
+                Some(Validator::Tag(t)) => Some(bytes(t)),
+                _ => None,
+            },
+            modified: self.modified.as_ref().map(bytes),
+            date: if matches!(self.validator, Some(Validator::Modified(_))) {
+                self.date.as_ref().map(bytes)
+            } else {
+                None
+            },
+        }
+    }
+    pub fn restore(remote: &Remote) -> Option<Self> {
+        let mut headers = HeaderMap::new();
+        for (name, v) in [
+            (header::ETAG, &remote.tag),
+            (header::LAST_MODIFIED, &remote.modified),
+            (header::DATE, &remote.date),
+        ] {
+            if let Some(raw) = v {
+                headers.insert(name, HeaderValue::from_bytes(raw).ok()?);
+            }
+        }
+        Some(Self {
+            url: super::filename::parse_url(&remote.url).ok()?,
+            validator: Validator::read(&headers),
+            modified: headers.get(header::LAST_MODIFIED).cloned(),
+            date: headers.get(header::DATE).cloned(),
+        })
     }
     pub fn pause_reason(&self) -> PauseReason {
         if self.validator.is_some() {

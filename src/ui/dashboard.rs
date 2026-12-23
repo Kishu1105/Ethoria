@@ -72,6 +72,22 @@ fn header(ui: &mut Ui, rect: Rect, state: &mut AppState, colors: Palette) {
         create.min - vec2(CONTROL + GAP * 1.5, 0.),
         vec2(CONTROL, CONTROL),
     );
+    if state.search.is_none() && state.library.journal.is_some() && state.counts().total > 0 {
+        let clear = Rect::from_center_size(search.center() - vec2(66., 0.), vec2(74., CONTROL));
+        if components::button(ui, clear, "Clear history", colors)
+            .on_hover_text("Manage saved history")
+            .clicked()
+        {
+            state.confirm = Some(crate::app::Confirm::Clear(false))
+        }
+        ui.painter().text(
+            clear.center(),
+            Align2::CENTER_CENTER,
+            "Clear…",
+            theme::SMALL,
+            colors.secondary,
+        );
+    }
     let search_id = Id::unique("search-input");
     let shortcuts = state.confirm.is_none()
         && state.draft.is_none()

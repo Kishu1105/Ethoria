@@ -9,7 +9,10 @@ use windows_sys::Win32::{
     },
 };
 
-pub fn fit_to_work_area(builder: egui::ViewportBuilder) -> egui::ViewportBuilder {
+pub fn fit_to_work_area(
+    builder: egui::ViewportBuilder,
+    position: Option<[f32; 2]>,
+) -> egui::ViewportBuilder {
     let mut work = RECT::default();
     let mut frame = RECT::default();
     // SAFETY: winit has initialized DPI awareness at this point. These calls
@@ -28,6 +31,8 @@ pub fn fit_to_work_area(builder: egui::ViewportBuilder) -> egui::ViewportBuilder
     let dimensions = |r: RECT| vec2((r.right - r.left) as f32, (r.bottom - r.top) as f32) / scale;
     let origin = pos2(work.left as f32 / scale, work.top as f32 / scale);
     let room = dimensions(work) - dimensions(frame);
+    let mut builder = builder;
+    builder.position = position.map(Into::into);
     fit(builder, origin, room)
 }
 
@@ -39,15 +44,27 @@ fn fit(builder: egui::ViewportBuilder, origin: egui::Pos2, room: Vec2) -> egui::
     if room.x < min.x || room.y < min.y {
         return builder.with_maximized(true);
     }
-    let size = preferred.min(room.floor());
-    builder
-        .with_inner_size(size)
-        .with_position(origin + (room - size) * 0.5)
+    let size = preferred.max(min).min(room.floor());
+    let position = builder
+        .position
+        .unwrap_or(origin + (room - size) * 0.5)
+        .clamp(origin, origin + (room - size));
+    builder.with_inner_size(size).with_position(position)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clamps_a_disconnected_display_position() {
+        let b = egui::ViewportBuilder::default()
+            .with_inner_size([1300., 780.])
+            .with_min_inner_size([900., 600.])
+            .with_position([-2048., 1500.]);
+        let result = fit(b, pos2(0., 0.), vec2(1100., 720.));
+        assert_eq!(result.position, Some(pos2(0., 0.)));
+        assert_eq!(result.inner_size, Some(vec2(1100., 720.)));
+    }
     #[test]
     fn stays_inside_work_area_at_multiple_display_scales() {
         for scale in [1., 1.25, 1.5] {

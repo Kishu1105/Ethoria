@@ -9,7 +9,25 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
-use crate::models::Category;
+use crate::{
+    models::Category,
+    persistence::{Change, Journal},
+};
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Receipt {
+    stamp: storage::Stamp,
+    pub offset: u64,
+    remote: range::Remote,
+}
+impl Receipt {
+    pub fn available(&self, folder: &std::path::Path) -> bool {
+        self.stamp.available(folder, self.offset)
+    }
+    pub fn resumable(&self) -> bool {
+        range::Resource::restore(&self.remote)
+            .is_some_and(|r| r.pause_reason() == PauseReason::Ready)
+    }
+}
 use progress::Progress;
 use reqwest::Url;
 use std::path::PathBuf;
@@ -47,6 +65,11 @@ pub enum Status {
     Cancelling,
     Cancelled,
     Completed,
+    Missing,
+    Interrupted,
+    Locked,
+    Saving,
+    Unsaved(&'static str),
     Failed(&'static str),
 }
 impl Status {
@@ -64,6 +87,9 @@ impl Status {
 
 #[derive(Clone)]
 pub struct Snapshot {
+    pub receipt: Option<std::sync::Arc<Receipt>>,
+    pub persistent: bool,
+    pub can_pause_exit: bool,
     pub name: String,
     pub progress: Progress,
     pub status: Status,
@@ -72,6 +98,9 @@ pub struct Snapshot {
 impl Snapshot {
     fn new(request: &Request) -> Self {
         Self {
+            receipt: None,
+            persistent: false,
+            can_pause_exit: false,
             name: request.initial_name(),
             progress: Progress::default(),
             status: Status::Connecting,
@@ -79,6 +108,7 @@ impl Snapshot {
     }
 }
 
+#[derive(Clone)]
 pub struct Record {
     pub id: u64,
     pub request: Request,
@@ -89,7 +119,9 @@ impl Record {
         let in_category = match category {
             Category::All => true,
             Category::Active => self.current.status.active(),
-            Category::Completed => self.current.status == Status::Completed,
+            Category::Completed => {
+                matches!(self.current.status, Status::Completed | Status::Missing)
+            }
             Category::Paused => matches!(self.current.status, Status::Paused(_)),
             other => Category::from_filename(&self.current.name) == Some(other),
         };
@@ -101,6 +133,7 @@ impl Record {
 
 #[derive(Default)]
 pub struct Library {
+    pub journal: Option<Journal>,
     records: Vec<Record>,
     next_id: u64,
     engine: engine::Engine,
@@ -109,6 +142,115 @@ pub struct Library {
 }
 
 impl Library {
+    pub fn restore(journal: Journal, next_id: u64) -> Self {
+        Self {
+            journal: Some(journal),
+            next_id,
+            ..Default::default()
+        }
+    }
+    pub fn saving(&self) -> bool {
+        self.journal.as_ref().is_some_and(Journal::busy)
+    }
+    pub fn more(&self) -> bool {
+        self.journal.as_ref().is_some_and(|j| j.remaining.total > 0)
+    }
+    pub fn load_more(&mut self) {
+        if let Some(j) = &mut self.journal
+            && !j.busy()
+            && j.remaining.total > 0
+        {
+            j.push(Change::Load(j.remaining.before))
+        }
+    }
+    pub fn clear(&mut self, all: bool) {
+        if let Some(j) = &mut self.journal
+            && !j.busy()
+        {
+            self.records.retain(|r| {
+                !matches!(r.current.status, Status::Completed | Status::Missing)
+                    && !(all && matches!(r.current.status, Status::Failed(_) | Status::Cancelled))
+            });
+            j.push(Change::Clear(all))
+        }
+    }
+    pub fn unsaved(&self) -> Option<(u64, &'static str)> {
+        self.records.iter().find_map(|r| {
+            if let Status::Unsaved(e) = r.current.status {
+                Some((r.id, e))
+            } else {
+                None
+            }
+        })
+    }
+    pub fn retry_save(&mut self, id: u64) {
+        if self.active() {
+            return;
+        }
+        if let Some(r) = self
+            .records
+            .iter_mut()
+            .find(|r| r.id == id && matches!(r.current.status, Status::Unsaved(_)))
+        {
+            r.current.status = Status::Pausing;
+            self.active = self.engine.submit(r);
+        }
+    }
+    pub fn can_pause_exit(&self) -> bool {
+        self.journal.is_some()
+            && self.records.iter().any(|r| {
+                r.current.status == Status::Downloading
+                    && r.current.progress.bytes > 0
+                    && r.current.can_pause_exit
+            })
+    }
+    fn persist(&mut self, id: u64) {
+        if let Some(j) = &mut self.journal
+            && let Some(r) = self.records.iter_mut().find(|r| r.id == id)
+        {
+            if matches!(r.current.status, Status::Unsaved(_)) {
+                return;
+            }
+            j.push(Change::Save(Box::new(r.clone())));
+            if matches!(r.current.status, Status::Paused(_)) {
+                r.current.status = Status::Saving
+            }
+        }
+    }
+    fn submit(&mut self, mut record: Record) {
+        let id = record.id;
+        record.current.persistent = self.journal.is_some();
+        self.active = self.engine.submit(&mut record);
+        self.records.insert(0, record);
+        self.persist(id);
+    }
+    fn poll_history(&mut self) {
+        let Some(j) = &mut self.journal else { return };
+        let Some((op, page)) = j.poll() else { return };
+        if let Some(page) = page {
+            j.invalid |= page.invalid;
+            j.remaining = page.remaining;
+            self.records.extend(page.records);
+        }
+        match op {
+            Change::Save(r) if matches!(r.current.status, Status::Paused(_)) => {
+                if let Some(saved) = self
+                    .records
+                    .iter_mut()
+                    .find(|v| v.id == r.id && v.current.status == Status::Saving)
+                {
+                    saved.current.status = r.current.status;
+                }
+            }
+            Change::Clear(_) => {
+                // Reload counts and the next slice below the loaded boundary.
+                if j.remaining.total > 0 {
+                    j.push(Change::Load(j.remaining.before))
+                }
+            }
+            _ => {}
+        }
+    }
     pub fn records(&self) -> &[Record] {
         &self.records
     }
@@ -125,14 +267,16 @@ impl Library {
         if self.active() {
             return false;
         }
+        if self.next_id >= i64::MAX as u64 - 1 {
+            return false;
+        }
         self.next_id += 1;
-        let mut record = Record {
+        let record = Record {
             id: self.next_id,
             current: Snapshot::new(&request),
             request,
         };
-        self.active = self.engine.submit(&mut record);
-        self.records.insert(0, record);
+        self.submit(record);
         true
     }
     pub fn retry(&mut self, id: u64) {
@@ -144,8 +288,7 @@ impl Library {
         }) {
             let mut record = self.records.remove(index);
             record.current = Snapshot::new(&record.request);
-            self.active = self.engine.submit(&mut record);
-            self.records.insert(0, record);
+            self.submit(record);
         }
     }
     pub fn has_paused(&self) -> bool {
@@ -185,15 +328,26 @@ impl Library {
         }
         let mut record = self.records.remove(i);
         if restart {
+            let receipt = record.current.receipt.take();
             record.current = Snapshot::new(&record.request);
+            record.current.receipt = receipt;
         } else {
             record.current.status = Status::Resuming;
         }
-        self.active = self.engine.submit(&mut record);
-        self.records.insert(0, record);
+        self.submit(record);
         true
     }
 
+    pub fn cancel_unsaved(&mut self, id: u64) {
+        if let Some(r) = self
+            .records
+            .iter_mut()
+            .find(|r| r.id == id && matches!(r.current.status, Status::Saving | Status::Unsaved(_)))
+        {
+            r.current.status = Status::Paused(PauseReason::Ready);
+            self.discard(id, false);
+        }
+    }
     pub fn discard(&mut self, id: u64, remove: bool) {
         if self.cleaning() {
             return;
@@ -203,7 +357,7 @@ impl Library {
             .iter_mut()
             .find(|r| r.id == id && matches!(r.current.status, Status::Paused(_)))
         {
-            self.cleanup = self.engine.discard(id, remove);
+            self.cleanup = self.engine.discard(r, remove);
             r.current.status = if self.cleanup.is_some() {
                 Status::Discarding
             } else {
@@ -233,32 +387,50 @@ impl Library {
         }
     }
     pub fn remove(&mut self, id: u64) {
+        let count = self.records.len();
         self.records.retain(|r| {
             r.id != id
                 || !matches!(
                     r.current.status,
-                    Status::Completed | Status::Failed(_) | Status::Cancelled
+                    Status::Completed
+                        | Status::Missing
+                        | Status::Locked
+                        | Status::Interrupted
+                        | Status::Failed(_)
+                        | Status::Cancelled
                 )
         });
+        if count != self.records.len()
+            && let Some(j) = &mut self.journal
+        {
+            j.push(Change::Remove(id))
+        }
     }
     pub fn poll(&mut self) {
+        self.poll_history();
         if let Some(cleanup) = &mut self.cleanup
             && let Some(status) = cleanup.poll()
         {
             let id = cleanup.id;
             if let Some(r) = self.records.iter_mut().find(|r| r.id == id) {
                 r.current.status = status;
+                r.current.receipt = None;
             }
-            if cleanup.remove && status == Status::Cancelled {
-                self.remove(id);
-            }
+            let remove = cleanup.remove && status == Status::Cancelled;
             self.cleanup = None;
+            if remove {
+                self.remove(id)
+            } else {
+                self.persist(id)
+            }
         }
         if let Some(attempt) = &mut self.active
             && let Some(record) = self.records.iter_mut().find(|r| r.id == attempt.id)
             && attempt.poll(&mut record.current)
         {
+            let id = attempt.id;
             self.active = None;
+            self.persist(id);
         }
     }
 }

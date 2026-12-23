@@ -437,3 +437,260 @@ fn endurance_pause_resume_cancel_and_complete() {
         assert_eq!(fs::read(file.unwrap().path()).unwrap(), b"abcdefgh");
     }
 }
+
+fn open_library(root: &Path) -> Library {
+    let (j, id) = crate::persistence::Journal::start(root.join("history")).unwrap();
+    let mut lib = Library::restore(j, id);
+    until(&mut lib, |l| !l.saving());
+    lib
+}
+fn settle(lib: &mut Library) {
+    until(lib, |l| !l.active() && !l.saving() && !l.cleaning());
+}
+fn close_normally(lib: Library) {
+    use crate::app::{AppState, Exit};
+    use eframe::egui::{Context, RawInput, ViewportEvent, ViewportId};
+    let mut app = AppState::default();
+    app.library = lib;
+    let ctx = Context::default();
+    let mut input = RawInput::default();
+    input
+        .viewports
+        .get_mut(&ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(ViewportEvent::Close);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        ctx.run_ui(std::mem::take(&mut input), |ui| app.update(ui.ctx()))
+            .textures_delta
+            .clear();
+        if matches!(app.exit, Exit::Force) {
+            break;
+        }
+        assert!(!matches!(app.exit, Exit::Confirm));
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!app.library.saving());
+}
+
+#[test]
+fn persistent_pauses_offline_restore_reject_tampering_and_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut lib = open_library(root);
+    for validator in [TAG, TAG, TAG, "", TAG] {
+        let (url, server) = server(move |l| send_start(&l, validator, true));
+        start(&mut lib, url, root);
+        until(&mut lib, |l| l.records()[0].current.progress.bytes == 7);
+        lib.pause();
+        settle(&mut lib);
+        assert!(matches!(lib.records()[0].current.status, Status::Paused(_)));
+        server.join().unwrap();
+    }
+    close_normally(lib);
+    // The worker releases its exclusive handles as the command channel closes.
+    let first = root.join("sample.ZIP.part");
+    let replaced = root.join("sample.ZIP.1.part");
+    let edited = root.join("sample.ZIP.2.part");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while fs::remove_file(&first).is_err() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    fs::rename(&replaced, root.join("moved")).unwrap();
+    fs::write(&replaced, b"abcdefg").unwrap();
+    fs::write(&edited, b"changed").unwrap();
+    let mut lib = open_library(root);
+    assert_eq!(lib.records().len(), 5);
+    for id in [1, 2, 4] {
+        assert!(!lib.continue_download(id, false));
+    }
+    assert!(lib.continue_download(3, false));
+    settle(&mut lib);
+    assert!(matches!(
+        lib.records()[0].current.status,
+        Status::Paused(PauseReason::Restart(_))
+    ));
+    for id in [2, 3, 5] {
+        lib.discard(id, false);
+        settle(&mut lib);
+    }
+    assert_eq!(fs::read(replaced).unwrap(), b"abcdefg");
+    assert_eq!(fs::read(edited).unwrap(), b"changed");
+    assert!(!root.join("sample.ZIP.4.part").exists());
+    close_normally(lib);
+}
+
+#[test]
+fn four_process_pause_resume_and_completed_history() {
+    const BLOCK: usize = 65536;
+    const TOTAL: usize = 1600 * BLOCK;
+    const CUTS: [usize; 4] = [0, 400 * BLOCK, 1200 * BLOCK, TOTAL];
+    if let Some(root) = std::env::var_os("ETHORIA_TEST_CHILD_ROOT") {
+        let root = Path::new(&root);
+        let stage: usize = std::env::var("ETHORIA_TEST_CHILD_STAGE")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut lib = open_library(root);
+        let part = root.join("sample.ZIP.part");
+        if stage == 0 {
+            assert!(lib.records().is_empty());
+            let url = Url::parse(&std::env::var("ETHORIA_TEST_SOURCE").unwrap()).unwrap();
+            assert_eq!(start(&mut lib, url, root), 1);
+        } else {
+            assert_eq!(lib.records().len(), 1);
+            let r = &lib.records()[0];
+            assert_eq!(r.id, 1);
+            assert_eq!(r.current.progress.bytes, CUTS[stage] as u64);
+            assert_eq!(r.current.progress.total, Some(TOTAL as u64));
+            assert_eq!(r.current.progress.rate, 0);
+            assert!(!lib.active());
+            if stage == 3 {
+                assert_eq!(r.current.status, Status::Completed);
+                assert!(!part.exists());
+                close_normally(lib);
+                return;
+            }
+            assert_eq!(r.current.status, Status::Paused(PauseReason::Ready));
+            assert_eq!(fs::metadata(&part).unwrap().len(), CUTS[stage] as u64);
+            assert!(lib.continue_download(1, false));
+        }
+        if stage < 2 {
+            until(&mut lib, |l| {
+                l.records()[0].current.progress.bytes == CUTS[stage + 1] as u64 || !l.active()
+            });
+            assert!(lib.can_pause_exit());
+            lib.pause();
+            settle(&mut lib);
+            assert_eq!(
+                lib.records()[0].current.status,
+                Status::Paused(PauseReason::Ready)
+            );
+        } else {
+            settle(&mut lib);
+            assert_eq!(lib.records()[0].current.status, Status::Completed);
+        }
+        close_normally(lib);
+        return;
+    }
+    let dir = match std::env::var_os("ETHORIA_BENCH_DIR") {
+        Some(root) => tempfile::tempdir_in(root).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    };
+    let (url, server) = server(|listener| {
+        let mut block = [0; BLOCK];
+        listener.set_nonblocking(true).unwrap();
+        for pair in CUTS.windows(2) {
+            let start = pair[0];
+            let deadline = Instant::now() + Duration::from_secs(35);
+            let mut socket = loop {
+                if let Ok((socket, _)) = listener.accept() {
+                    break socket;
+                }
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            };
+            socket.set_nonblocking(false).unwrap();
+            let headers = request(&socket);
+            if start == 0 {
+                assert!(!headers.to_lowercase().contains("range:"));
+                write!(socket, "HTTP/1.1 200 OK\r\n").unwrap();
+            } else {
+                assert_range(&headers, start as u64, "\"original\"");
+                write!(
+                    socket,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{TOTAL}\r\n",
+                    TOTAL - 1
+                )
+                .unwrap();
+            }
+            write!(
+                socket,
+                "{TAG}Accept-Ranges: bytes\r\nContent-Length: {}\r\n\r\n",
+                TOTAL - start
+            )
+            .unwrap();
+            for i in start / BLOCK..pair[1] / BLOCK {
+                data(&mut block, i);
+                socket.write_all(&block).unwrap();
+            }
+            if pair[1] < TOTAL {
+                disconnected(socket)
+            }
+        }
+    });
+    let mut ids = std::collections::HashSet::new();
+    for stage in 0..4 {
+        use std::os::windows::process::CommandExt;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "download::resume_tests::four_process_pause_resume_and_completed_history",
+                "--nocapture",
+            ])
+            .creation_flags(0x08000000)
+            .env("ETHORIA_TEST_CHILD_ROOT", dir.path())
+            .env("ETHORIA_TEST_CHILD_STAGE", stage.to_string())
+            .env("ETHORIA_TEST_SOURCE", url.as_str())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert!(ids.insert(pid));
+        assert!(child.wait().unwrap().success(), "session {stage}");
+        println!(
+            "session {} PID {} · committed {}",
+            stage + 1,
+            pid,
+            CUTS[(stage + 1).min(3)]
+        );
+        if stage < 2 {
+            assert_eq!(
+                fs::metadata(dir.path().join("sample.ZIP.part"))
+                    .unwrap()
+                    .len(),
+                CUTS[stage + 1] as u64
+            )
+        }
+    }
+    server.join().unwrap();
+    let mut file = fs::File::open(dir.path().join("sample.ZIP")).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), TOTAL as u64);
+    let (mut expected, mut actual) = ([0; BLOCK], [0; BLOCK]);
+    for i in 0..TOTAL / BLOCK {
+        data(&mut expected, i);
+        file.read_exact(&mut actual).unwrap();
+        assert!(expected == actual, "Incorrect file data at block {i}");
+    }
+}
+#[test]
+fn locked_database_does_not_acknowledge_pause_until_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lib = open_library(dir.path());
+    let (url, server) = server(|l| send_start(&l, TAG, true));
+    start(&mut lib, url, dir.path());
+    until(&mut lib, |l| {
+        !l.saving() && l.records()[0].current.progress.bytes == 7
+    });
+    let other = rusqlite::Connection::open(dir.path().join("history/ethoria.db")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    lib.pause();
+    until(&mut lib, |l| l.journal.as_ref().unwrap().error.is_some());
+    assert_eq!(lib.records()[0].current.status, Status::Saving);
+    assert!(!lib.continue_download(1, false));
+    assert!(lib.saving());
+    other.execute_batch("ROLLBACK").unwrap();
+    lib.journal.as_mut().unwrap().retry();
+    settle(&mut lib);
+    assert_eq!(
+        lib.records()[0].current.status,
+        Status::Paused(PauseReason::Ready)
+    );
+    server.join().unwrap();
+    lib.discard(1, true);
+    settle(&mut lib);
+    assert!(lib.records().is_empty());
+    close_normally(lib);
+}

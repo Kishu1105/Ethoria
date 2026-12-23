@@ -206,6 +206,19 @@ pub fn show(ctx: &Context, state: &mut AppState, colors: Palette, opening: bool)
 
 pub fn confirm(ctx: &Context, state: &mut AppState, colors: Palette, action: Confirm) {
     let (title, desc, button) = match action {
+        Confirm::Clear(all) => (
+            if all {
+                "Clear inactive history?"
+            } else {
+                "Clear completed history?"
+            },
+            if all {
+                "Remove completed, cancelled and failed records? Files and paused downloads stay untouched."
+            } else {
+                "Remove all completed records, including missing files? Downloaded files stay on disk."
+            },
+            "Clear history",
+        ),
         Confirm::Restart(_) => (
             "Restart download?",
             "Discard saved progress and download the file from the beginning?",
@@ -231,12 +244,23 @@ pub fn confirm(ctx: &Context, state: &mut AppState, colors: Palette, action: Con
                 .font(theme::BODY)
                 .color(colors.secondary),
         );
+        if let Confirm::Clear(mut all) = action
+            && ui
+                .checkbox(&mut all, "Include cancelled and failed downloads")
+                .changed()
+        {
+            state.confirm = Some(Confirm::Clear(all))
+        }
         ui.add_space(24.);
         let (area, _) = ui.allocate_exact_size(vec2(430., CONTROL), Sense::hover());
         if components::action(
             ui,
             Rect::from_min_size(area.min + vec2(108., 0.), vec2(116., CONTROL)),
-            "Keep paused",
+            if matches!(action, Confirm::Clear(_)) {
+                "Keep history"
+            } else {
+                "Keep paused"
+            },
             None,
             false,
             colors,
@@ -257,6 +281,7 @@ pub fn confirm(ctx: &Context, state: &mut AppState, colors: Palette, action: Con
     } else if accepted {
         state.confirm = None;
         match action {
+            Confirm::Clear(all) => state.library.clear(all),
             Confirm::Restart(id) => super::download_row::continue_download(state, id, true),
             Confirm::Remove(id) => state.library.discard(id, true),
         }
@@ -265,6 +290,10 @@ pub fn confirm(ctx: &Context, state: &mut AppState, colors: Palette, action: Con
 }
 
 pub fn exit(ctx: &Context, state: &mut AppState, colors: Palette) {
+    if state.library.journal.is_some() {
+        persistent_exit(ctx, state, colors);
+        return;
+    }
     let response = modal("confirm-exit", colors).show(ctx, |ui| {
         let (body, _) = ui.allocate_exact_size(vec2(408., 142.), Sense::hover());
         let at = |x, y| body.min + vec2(x, y);
@@ -352,6 +381,123 @@ pub fn exit(ctx: &Context, state: &mut AppState, colors: Palette) {
     }
 }
 
+fn persistent_exit(ctx: &Context, state: &mut AppState, colors: Palette) {
+    let waiting = matches!(state.exit, Exit::Waiting(_));
+    let allow = state.library.can_pause_exit();
+    let slow = matches!(state.exit,Exit::Waiting(t) if t.elapsed().as_secs()>10);
+    let response = modal("save-and-close", colors).show(ctx, |ui| {
+        ui.set_width(475.);
+        ui.label(
+            RichText::new(if waiting {
+                "Saving before exit…"
+            } else {
+                "Download in progress"
+            })
+            .font(theme::strong(theme::TITLE))
+            .color(colors.text),
+        );
+        ui.add_space(12.);
+        ui.label(if slow {
+            "Saving is taking longer than expected. Return to check progress."
+        } else if waiting {
+            "Waiting for the file and history to finish saving."
+        } else if allow {
+            "Resume depends on the server still providing the same file."
+        } else {
+            "Safe resume is unconfirmed. Cancelling discards the active download."
+        });
+        ui.add_space(20.);
+        if !waiting || slow {
+            ui.horizontal(|ui| {
+                if ui.button("Keep Ethoria open").clicked() {
+                    ui.close()
+                }
+                if !waiting && allow && ui.button("Pause and exit").clicked() {
+                    state.library.pause();
+                    state.pause_exit = true;
+                    state.exit = Exit::Waiting(std::time::Instant::now());
+                }
+                if !waiting && ui.button("Cancel download and exit").clicked() {
+                    state.library.cancel();
+                    state.pause_exit = false;
+                    state.exit = Exit::Waiting(std::time::Instant::now());
+                }
+            });
+        }
+    });
+    if response.should_close() {
+        state.exit = Exit::Open;
+        state.pause_exit = false
+    }
+    if matches!(state.exit, Exit::Waiting(_)) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(80))
+    }
+}
+
+pub fn unsaved(ctx: &Context, state: &mut AppState, colors: Palette, id: u64, error: &str) {
+    modal("file-error", colors).show(ctx, |ui| {
+        ui.set_width(410.);
+        ui.label("The partial file could not be saved safely.");
+        ui.label(error);
+        ui.horizontal(|ui| {
+            if ui.button("Retry saving").clicked() {
+                state.library.retry_save(id);
+                ctx.request_repaint()
+            }
+            if ui.button("Cancel and discard").clicked() {
+                state.library.cancel_unsaved(id);
+                ctx.request_repaint()
+            }
+        });
+    });
+}
+
+pub fn storage_error(ctx: &Context, state: &mut AppState, colors: Palette, message: &str) {
+    modal("storage-error", colors).show(ctx, |ui| {
+        ui.set_width(410.);
+        ui.label(
+            RichText::new("History unavailable")
+                .font(theme::strong(theme::TITLE))
+                .color(colors.text),
+        );
+        ui.add_space(12.);
+        ui.label(message);
+        ui.add_space(12.);
+        let can_close = !state.library.active()
+            && !state.library.cleaning()
+            && state.library.unsaved().is_none()
+            && !state
+                .library
+                .records()
+                .iter()
+                .any(|r| r.current.status == crate::download::Status::Saving);
+        if let Some(j) = &mut state.library.journal {
+            ui.label("Changes are not saved. Keep Ethoria open while you resolve this.");
+            if ui.button("Retry saving").clicked() {
+                j.retry();
+                ctx.request_repaint()
+            }
+            if can_close && ui.button("Exit without saving pending changes").clicked() {
+                state.exit = Exit::Force;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            if let Some(id) = j.failed_pause()
+                && ui
+                    .button("Discard this pause and cancel download")
+                    .clicked()
+            {
+                j.cancel_failed();
+                state.library.cancel_unsaved(id);
+                ctx.request_repaint();
+            }
+        } else {
+            ui.label("Check the Ethoria folder under Local AppData, then reopen the application.");
+            if ui.button("Close Ethoria").clicked() {
+                ctx.send_viewport_cmd(ViewportCommand::Close)
+            }
+        }
+    });
+}
 #[cfg(test)]
 mod tests {
     use super::*;

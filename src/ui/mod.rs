@@ -23,6 +23,17 @@ pub fn show(ui: &mut Ui, state: &mut AppState, waveform: &mut Waveform) {
     let content = Rect::from_min_max(sidebar.right_top(), bounds.max);
     ui.painter().rect_filled(bounds, 0, colors.surface);
 
+    if let Some(error) = state
+        .startup_error
+        .or_else(|| state.library.journal.as_ref().and_then(|j| j.error))
+    {
+        dialog::storage_error(ui.ctx(), state, colors, error.0);
+        return;
+    }
+    if let Some((id, error)) = state.library.unsaved() {
+        dialog::unsaved(ui.ctx(), state, colors, id, error);
+        return;
+    }
     sidebar::show(ui, sidebar, state, colors);
     let opening = state.draft.is_none();
     dashboard::show(ui, content, state, colors, waveform);

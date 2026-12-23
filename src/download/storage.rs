@@ -3,15 +3,16 @@
 use super::filename::validate;
 use std::{
     fs::{File, OpenOptions},
-    io::{self, BufWriter, Seek, SeekFrom, Write},
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
     mem::{offset_of, size_of},
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
-    FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle, SetFileInformationByHandle,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+    FILE_RENAME_INFO, FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle,
+    SetFileInformationByHandle,
 };
 
 fn explain(err: io::Error, fallback: &'static str) -> &'static str {
@@ -52,7 +53,34 @@ fn identity(file: &File) -> Result<(u32, u32, u32), &'static str> {
     ))
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Stamp {
+    path: PathBuf,
+    identity: (u32, u32, u32),
+    digest: [u8; 32],
+}
+
+impl Stamp {
+    pub fn available(&self, folder: &Path, bytes: u64) -> bool {
+        if folder.canonicalize().ok().as_deref() != self.path.parent() {
+            return false;
+        }
+        OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&self.path)
+            .is_ok_and(|f| {
+                identity(&f) == Ok(self.identity) && f.metadata().is_ok_and(|m| m.len() == bytes)
+            })
+    }
+}
+fn hasher() -> ring::digest::Context {
+    ring::digest::Context::new(&ring::digest::SHA256)
+}
 pub struct Partial {
+    digest: ring::digest::Context,
+    parked_digest: Option<ring::digest::Context>,
+    preserve: bool,
     writer: BufWriter<File>,
     folder: PathBuf,
     path: PathBuf,
@@ -82,11 +110,14 @@ impl Partial {
                 .write(true)
                 .create_new(true)
                 .share_mode(0)
-                .access_mode(FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE)
+                .access_mode(FILE_GENERIC_WRITE | FILE_GENERIC_READ | FILE_READ_ATTRIBUTES | DELETE)
                 .open(&path);
             match file {
                 Ok(file) => {
                     return Ok(Self {
+                        digest: hasher(),
+                        parked_digest: None,
+                        preserve: false,
                         writer: BufWriter::with_capacity(BUFFER, file),
                         path,
                         folder,
@@ -101,7 +132,9 @@ impl Partial {
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
-        write_bytes(&mut self.writer, bytes)
+        write_bytes(&mut self.writer, bytes)?;
+        self.digest.update(bytes);
+        Ok(())
     }
 
     pub fn finish_writes(&mut self, received: u64) -> Result<(), &'static str> {
@@ -131,13 +164,87 @@ impl Partial {
         Ok(())
     }
 
+    pub fn checkpoint(&mut self, folder: &Path, offset: u64) -> Result<Stamp, &'static str> {
+        self.verify(folder, offset)?;
+        let stamp = Stamp {
+            path: self.path.clone(),
+            identity: identity(self.writer.get_ref())?,
+            digest: self
+                .digest
+                .clone()
+                .finish()
+                .as_ref()
+                .try_into()
+                .map_err(|_| UNAVAILABLE)?,
+        };
+        self.preserve = true;
+        Ok(stamp)
+    }
+    // An authenticated receipt is still only a claim. Open without following a
+    // substituted link, then verify the exact object and content before mutation.
+    pub fn reopen(folder: &Path, stamp: &Stamp, offset: u64) -> Result<Self, &'static str> {
+        let folder = folder.canonicalize().map_err(|_| UNAVAILABLE)?;
+        let path = &stamp.path;
+        let name = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .ok_or(UNAVAILABLE)?;
+        if path.parent() != Some(folder.as_path())
+            || !name.ends_with(".part")
+            || name.contains(':')
+            || !folder.is_dir()
+        {
+            return Err(UNAVAILABLE);
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|_| UNAVAILABLE)?;
+        if identity(&file)? != stamp.identity
+            || file.metadata().map_err(|_| UNAVAILABLE)?.len() != offset
+        {
+            return Err(UNAVAILABLE);
+        }
+        let mut digest = hasher();
+        let mut buf = vec![0; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf).map_err(|_| UNAVAILABLE)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buf[..n]);
+        }
+        if digest.clone().finish().as_ref() != stamp.digest {
+            return Err(UNAVAILABLE);
+        }
+        let item = Self {
+            writer: BufWriter::with_capacity(0, file),
+            folder,
+            path: path.clone(),
+            finalized: false,
+            preserve: true,
+            parked_digest: Some(digest.clone()),
+            digest,
+        };
+        item.verify(&item.folder, offset)?;
+        Ok(item)
+    }
+
     pub fn park(&mut self, bytes: u64) -> Result<(), &'static str> {
         self.finish_writes(bytes)?;
+        self.parked_digest = Some(self.digest.clone());
         self.rebuffer(0)
     }
 
     pub fn rollback(&mut self, offset: u64) -> Result<(), &'static str> {
         self.rebuffer(0)?;
+        if let Some(old) = &self.parked_digest {
+            self.digest = old.clone();
+        }
         let file = self.writer.get_mut();
         file.set_len(offset)
             .and_then(|_| file.seek(SeekFrom::Start(offset)))
@@ -233,7 +340,7 @@ impl Partial {
 
 impl Drop for Partial {
     fn drop(&mut self) {
-        if !self.finalized {
+        if !self.finalized && !self.preserve {
             // Never remove a file by path, even if handle-based cleanup fails.
             let _ = self.mark_for_deletion();
         }

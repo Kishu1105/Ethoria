@@ -2,9 +2,9 @@
 
 Ethoria is a native download manager in development for Windows 10 and 11 on x64. It uses Rust 2024 and egui through eframe. The goal is reliable downloads with a responsive interface and low idle resource use.
 
-## Version 0.1.0 · Phase 3A
+## Version 0.1.0 · Phase 3B
 
-Ethoria downloads one direct HTTP or HTTPS file at a time in **Normal** mode. The session starts with an empty library, dark theme and Normal mode. Closing Ethoria clears the list and settings. Saved files stay on disk.
+Ethoria downloads one direct HTTP or HTTPS file at a time in **Normal** mode. The first launch uses dark theme and Normal mode. Ethoria restores history, theme, mode, destination and window placement on subsequent launches.
 
 ### Download a file
 
@@ -18,7 +18,9 @@ Ethoria downloads one direct HTTP or HTTPS file at a time in **Normal** mode. Th
 8. Choose **Resume** on a paused row to request only the remaining bytes. If the server cannot safely resume, **Restart** asks before discarding progress and downloading again. A temporary interruption can leave a resumable record.
 9. **Cancel** discards unfinished data. **Retry** starts a cancelled or failed transfer from byte zero. Removing a paused row requires confirmation.
 
-**Keep Ethoria open to retain paused files.** Closing with unfinished work offers a choice to return or discard and exit. Closing and reopening cannot restore this session.
+**Wait for Paused before closing.** A saved pause survives normal shutdown. When the server advertises ranges and has a safe validator, you can also select **Pause and exit** during a transfer. Resume is always manual and requires a new server check. Cancelling the active download leaves other paused downloads intact.
+
+**Clear…** removes completed history after confirmation. You can include failed and cancelled entries. Downloaded files remain on disk. Missing files can be downloaded again as fresh copies.
 
 Click the folder icon on a completed row to open its directory. Ethoria never launches the downloaded file. Removing a completed row keeps the file on disk. Hover over a name for its full path.
 
@@ -29,10 +31,11 @@ Use **Ctrl+F** to search filenames without regard to case and **Esc** to close s
 - A background worker starts on the first transfer. It reuses one single-thread Tokio runtime and one Reqwest client with Rustls certificate checks. GET follows up to ten redirects and refuses HTTPS downgrades. The connection timeout is 15 seconds and the read timeout is 30 seconds. There is no whole-file time limit.
 - Each attempt has its own cancellation signal and a channel holding only the latest progress snapshot. The UI samples active transfers about five times per second. Once idle it waits for events.
 - The worker streams the response through a 256 KiB write buffer to an exclusively created `.part` file beside the destination. It requests unencoded bytes, checks any known length, flushes, syncs and verifies the stored byte count before renaming. Length checks alone cannot verify the source or detect every corruption. With no length or framing, an early clean disconnect can look like a complete response.
-- Pausing drops the response, syncs and checks the file and releases the write buffer. The worker retains the exclusive Windows handle. Before resuming it compares the requested directory, file identity, length and write position. The effective URL and validators stay in memory.
+- Pausing drops the response, syncs and checks the file and releases the write buffer. The worker retains the exclusive Windows handle. Before resuming it compares the requested directory, file identity, length and write position. On a later launch Ethoria reopens the saved partial exclusively and checks its Windows file identity, length and SHA-256 digest before reuse or deletion.
 - Resume uses a single open-ended byte range with If-Range. A strong ETag takes priority. With no ETag, Ethoria accepts a Last-Modified timestamp only when the server Date is at least 60 seconds later. A resumed response must be a matching, single, identity-encoded 206 suffix ending at the verified total. Ethoria requires the validator to be repeated. A full response, rejected range or changed resource cannot be appended.
 - Existing files are preserved. Conflicts use numbered names such as `example (1).zip`. On cancellation or an unrecoverable initial failure, the worker requests deletion through its own partial file handle. A forced exit, system crash or Windows cleanup error may leave a partial file. Ethoria never scans for other partial files to delete.
-- URLs, including query strings, remain in the session record for retry. Errors omit the URL. There is no persistent history.
+- SQLite is bundled. Ethoria stores history in `%LOCALAPPDATA%\Ethoria\ethoria.db` and loads 64 records per page. Only one instance can use the database. Windows current-user DPAPI protects source URLs, paths and resume details. Display names, sizes, states and timestamps remain readable. If a source cannot be unlocked, supply a new URL for a fresh copy.
+- For storage errors, check disk space and permissions and retry. If history is damaged, close Ethoria and preserve the entire data directory before restoring a trusted backup. Interrupted transfers are never automatically resumed.
 
 ## Build from source
 
@@ -73,6 +76,7 @@ Set the process environment variable `ETHORIA_BENCH_DIR` to an existing scratch 
 | Path | Purpose |
 | --- | --- |
 | `Cargo.toml`, `Cargo.lock` | Package settings and exact dependency versions |
+| `src/persistence/` | SQLite migrations, history worker, preferences and Windows DPAPI |
 | `src/main.rs`, `src/window.rs` | Native window settings and startup |
 | `src/app.rs` | Session state, dialog drafts and eframe entry points |
 | `src/folders.rs` | Background Windows folder lookup, selection and Explorer actions |
@@ -93,6 +97,6 @@ Set the process environment variable `ETHORIA_BENCH_DIR` to an existing scratch 
 
 ## Planned work
 
-The library currently permits one active attempt. Future scheduling can track multiple attempts by record ID while retaining separate progress and cancellation channels. Persistent history, crash recovery, scheduling, bandwidth controls, browser integration and adaptive Prism segmentation remain future work.
+The library currently permits one active attempt. Future scheduling can track multiple attempts by record ID while retaining separate progress and cancellation channels. Crash recovery, scheduling, bandwidth controls, browser integration and adaptive Prism segmentation remain future work.
 
 No software license has been selected.

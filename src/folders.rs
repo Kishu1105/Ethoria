@@ -5,7 +5,7 @@ use std::{
 };
 use windows_sys::Win32::{
     System::Com::CoTaskMemFree,
-    UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath},
+    UI::Shell::{FOLDERID_Downloads, FOLDERID_LocalAppData, SHGetKnownFolderPath},
 };
 
 pub enum Action {
@@ -51,12 +51,18 @@ pub fn run(action: Action, wake: impl FnOnce() + Send + 'static) -> Result<Pendi
     Ok(rx)
 }
 
+pub fn data_dir() -> Option<PathBuf> {
+    known(&FOLDERID_LocalAppData).map(|p| p.join("Ethoria"))
+}
 fn downloads() -> Option<PathBuf> {
+    known(&FOLDERID_Downloads)
+}
+fn known(id: &windows_sys::core::GUID) -> Option<PathBuf> {
     let mut raw = ptr::null_mut();
     // SAFETY: SHGetKnownFolderPath returns a COM-allocated, NUL-terminated UTF-16
     // string on success. Copy it into an OsString and release the allocation once.
     unsafe {
-        let hr = SHGetKnownFolderPath(&FOLDERID_Downloads, 0, ptr::null_mut(), &mut raw);
+        let hr = SHGetKnownFolderPath(id, 0, ptr::null_mut(), &mut raw);
         if raw.is_null() {
             return None;
         }

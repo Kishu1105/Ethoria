@@ -41,8 +41,21 @@ impl From<rusqlite::Error> for Fault {
         })
     }
 }
+// Only older profiles omit this field. A new profile starts at three.
+fn legacy_limit() -> Option<u8> {
+    Some(1)
+}
+fn read_limit<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<u8>, D::Error> {
+    use serde::Deserialize;
+    Ok(serde_json::Value::deserialize(d)?
+        .as_u64()
+        .filter(|n| (1..=8).contains(n))
+        .map(|n| n as u8))
+}
 #[derive(Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Preferences {
+    #[serde(default = "legacy_limit", deserialize_with = "read_limit")]
+    pub simultaneous: Option<u8>,
     pub light: bool,
     pub prism: bool,
     pub destination: Option<PathBuf>,
@@ -93,7 +106,7 @@ pub struct Journal {
 impl Journal {
     pub fn start(root: PathBuf) -> Result<(Self, u64)> {
         let (init, ready) = mpsc::sync_channel(1);
-        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(10);
         let (reply, results) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("ethoria-history".into())
@@ -163,6 +176,13 @@ impl Journal {
         !self.queue.is_empty()
     }
     pub fn push(&mut self, change: Change) {
+        // Coalesce rapid selector changes without replacing an in-flight write.
+        if matches!(change, Change::Prefs(_))
+            && self.queue.len() > usize::from(self.waiting)
+            && matches!(self.queue.back(), Some(Change::Prefs(_)))
+        {
+            self.queue.pop_back();
+        }
         self.queue.push_back(change);
         self.dispatch();
     }

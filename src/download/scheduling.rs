@@ -1,6 +1,7 @@
 //! Bridge between ordered IDs, the journal and the existing transfer engine.
 //! Queue edits are reflected immediately, but never dispatched before commit.
 use super::{Change, Library, Record, Request, Snapshot, Status};
+use super::{engine::Slot, retry};
 use crate::queue::{Action, Edit, Processing};
 use std::collections::HashSet;
 
@@ -8,7 +9,8 @@ impl Library {
     pub fn can_start_now(&self) -> bool {
         !self.restoring
             && !self.schedule.closing
-            && !self.active()
+            && self.active.len() < 8
+            && self.slots() < self.limit()
             && self.schedule.running()
             && self.schedule.len() == 0
     }
@@ -133,27 +135,207 @@ impl Library {
         }
     }
 
+    pub fn limit(&self) -> usize {
+        self.limit.unwrap_or(3) as usize
+    }
+    pub fn set_limit(&mut self, n: usize) {
+        if !(1..=8).contains(&n) || n == self.limit() {
+            return;
+        }
+        self.limit = Some(n as u8);
+        if let Some(j) = self.journal.as_mut() {
+            j.prefs.simultaneous = self.limit;
+            j.push(Change::Prefs(j.prefs.clone()));
+        }
+        self.dispatch_next();
+    }
+    pub fn attempts(&self) -> usize {
+        self.active.len()
+    }
+    pub fn slots(&self) -> usize {
+        self.active
+            .values()
+            .filter(|a| a.slot == Slot::Assigned)
+            .count()
+    }
+    pub fn active_ids(&self) -> Vec<u64> {
+        self.active.values().map(|a| a.id).collect()
+    }
+    fn host_available(&self, hostname: &str) -> bool {
+        self.active
+            .values()
+            .filter(|a| a.slot == Slot::Assigned && *a.host.borrow() == hostname)
+            .count()
+            < retry::PER_HOST
+    }
+    pub fn fits(&self, url: &reqwest::Url) -> bool {
+        !self.schedule.closing
+            && self.active.len() < 8
+            && self.slots() < self.limit()
+            && self.host_available(retry::host(url))
+    }
+    pub fn next_wake(&self) -> Option<std::time::Duration> {
+        self.queue_deadline.map(|deadline| {
+            std::time::Duration::from_millis(deadline.saturating_sub(retry::now_ms()).min(60000))
+        })
+    }
+    pub fn cancel_resume(&mut self, id: u64) {
+        self.pending_resumes.retain(|v| *v != id);
+    }
+    pub fn can_launch(&self, id: u64) -> bool {
+        self.records
+            .iter()
+            .find(|r| r.id == id)
+            .is_some_and(|r| self.fits(&r.request.url))
+    }
+    pub(super) fn pausable(r: &Record) -> bool {
+        matches!(r.current.status, Status::Waiting(..))
+            || (r.current.status == Status::Downloading
+                && r.current.progress.bytes > 0
+                && r.current.can_pause_exit)
+    }
+    pub fn pause_all(&mut self) -> usize {
+        self.pending_resumes.clear();
+        self.pause_queue();
+        let ids: Vec<_> = self
+            .records
+            .iter()
+            .filter(|r| Self::pausable(r))
+            .map(|r| r.id)
+            .collect();
+        let unsupported = self.attempts() - ids.len();
+        for id in ids {
+            self.pause_id(id)
+        }
+        unsupported
+    }
+    pub fn resume_pending(&self, id: u64) -> bool {
+        self.pending_resumes.contains(&id)
+    }
+    pub fn request_resume(&mut self, id: u64) -> bool {
+        if self.continue_download(id, false) {
+            return true;
+        }
+        if !self.can_launch(id)
+            && !self.schedule.closing
+            && !self.resume_pending(id)
+            && self.records.iter().any(|r| {
+                r.id == id
+                    && matches!(r.current.status, Status::Paused(_))
+                    && r.current.server_wait() == 0
+            })
+        {
+            self.pending_resumes.push(id);
+        }
+        false
+    }
+    pub fn resume_all(&mut self) {
+        use super::PauseReason;
+        if !self.editing_allowed() {
+            return;
+        }
+        for r in &self.records {
+            if matches!(
+                r.current.status,
+                Status::Pausing
+                    | Status::Saving
+                    | Status::Paused(
+                        PauseReason::Ready | PauseReason::Retry(_) | PauseReason::Start
+                    )
+            ) && r.current.server_wait() == 0
+                && !self.pending_resumes.contains(&r.id)
+            {
+                self.pending_resumes.push(r.id)
+            }
+        }
+        self.run_queue();
+        self.dispatch_next()
+    }
+
+    // Scheduling runs on commands and acknowledgements only. Record order may
+    // differ from queue order; only the scheduler's positions establish FIFO.
     pub(super) fn dispatch_next(&mut self) {
-        if self.schedule.len() == 0 || self.saving() || self.cleaning() || self.unsaved().is_some()
+        self.queue_deadline = None;
+        if self.schedule.closing {
+            return;
+        }
+        // Pausing the queue does not interrupt existing retry budgets. Grant
+        // overdue retries before assigning newly available slots to queued files.
+        while self.slots() < self.limit() {
+            let Some(key) = self
+                .active
+                .iter()
+                .filter(|(_, a)| {
+                    a.slot == Slot::Requested
+                        && a.controllable()
+                        && self.host_available(&a.host.borrow())
+                })
+                .map(|(&key, _)| key)
+                .min()
+            else {
+                break;
+            };
+            self.active.get_mut(&key).unwrap().admit();
+        }
+        if self.restoring
+            || !self.schedule.running()
+            || self.saving()
+            || self.cleaning()
+            || self.unsaved().is_some()
         {
             return;
         }
-        let Some(id) = self.schedule.claim(usize::from(self.active())) else {
-            return;
-        };
-        let Some(index) = self
-            .records
-            .iter()
-            .position(|r| r.id == id && r.current.status == Status::Queued)
-        else {
-            self.pause_queue();
-            return;
-        };
-        let mut record = self.records.remove(index);
-        record.current.status = Status::Connecting;
-        self.submit(record);
-        if !self.active() {
-            self.pause_queue()
+        while self.active.len() < 8 && self.slots() < self.limit() {
+            if let Some(i) = self
+                .pending_resumes
+                .iter()
+                .position(|&id| self.can_launch(id) && !self.active.values().any(|a| a.id == id))
+            {
+                let id = self.pending_resumes.remove(i);
+                self.continue_download(id, false);
+                continue;
+            }
+            if self.schedule.len() == 0 {
+                return;
+            }
+            // Keep throttled rows queued, with one deadline for the entire
+            // scheduler even if there are thousands of waiting entries.
+            let now = retry::now_ms();
+            let mut wake = None;
+            let candidate = self
+                .records
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    r.current.status == Status::Queued
+                        && self.host_available(retry::host(&r.request.url))
+                })
+                .filter(|(_, r)| {
+                    let deadline = self.engine.hosts.deadline(retry::host(&r.request.url));
+                    if deadline <= now {
+                        return true;
+                    }
+                    wake = Some(deadline.min(wake.unwrap_or(u64::MAX)));
+                    false
+                })
+                .min_by_key(|(_, r)| self.schedule.position(r.id));
+            let Some((index, row)) = candidate else {
+                self.queue_deadline = wake;
+                return;
+            };
+            let id = row.id;
+            if self.schedule.claim(id).is_none() {
+                self.pause_queue();
+                return;
+            }
+            let mut record = self.records.remove(index);
+            record.current.status = Status::Connecting;
+            let before = self.slots();
+            self.submit(record);
+            if self.slots() == before {
+                self.pause_queue();
+                return;
+            }
         }
     }
 }

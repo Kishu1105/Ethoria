@@ -371,6 +371,7 @@ fn hundred_mib_five_resumes_only_fetch_remaining_bytes() {
 fn multiple_parked_downloads_and_single_active_slot() {
     let dir = tempfile::tempdir().unwrap();
     let mut lib = Library::default();
+    lib.set_limit(1);
     let mut ids = Vec::new();
     for i in 0..3 {
         let (url, server) = server(|l| send_start(&l, TAG, true));

@@ -168,6 +168,26 @@ impl Stamp {
             })
     }
 }
+// Best effort only. Other writers may consume space after the check, so
+// write, flush and publication errors remain authoritative.
+pub fn check_space(folder: &Path, bytes: Option<u64>) -> Result<(), &'static str> {
+    let Some(required) = bytes else { return Ok(()) };
+    let path: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0;
+    // SAFETY: the path is terminated, available is writable, other outputs optional.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 && required > available {
+        return Err("Not enough disk space. Free space or choose another folder.");
+    }
+    Ok(())
+}
 fn hasher() -> ring::digest::Context {
     ring::digest::Context::new(&ring::digest::SHA256)
 }

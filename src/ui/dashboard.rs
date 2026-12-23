@@ -28,13 +28,8 @@ pub fn show(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette, wa
     status(ui, footer, state, colors);
 
     let mut list = Rect::from_min_max(speed_panel.left_bottom(), pos2(inset.right(), footer.top()));
-    if state.library.schedule.len() > 0
-        || !state.library.schedule.running()
-        || state.category == Category::Queued
-    {
-        queue_bar(ui, list, state, colors);
-        list.min.y += 45.;
-    }
+    queue_bar(ui, list, state, colors);
+    list.min.y += 45.;
     if !state.library.records().is_empty()
         || state.category != Category::All
         || state.search.as_ref().is_some_and(|s| !s.is_empty())
@@ -61,46 +56,78 @@ pub fn show(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette, wa
 
 fn queue_bar(ui: &Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
     use crate::queue::Processing;
-    let count = state.library.schedule.len();
-    let mode = state.library.schedule.processing;
-    let (label, action) = match mode {
-        Processing::Running => ("Queue running", "Pause Queue"),
-        Processing::Ready => ("Waiting to start", "Start Queue"),
-        Processing::Paused => ("Queue paused", "Resume Queue"),
+    let lib = &mut state.library;
+    let mode = lib.schedule.processing;
+    let action = match mode {
+        Processing::Running => "Pause Queue",
+        Processing::Ready => "Start Queue",
+        Processing::Paused => "Resume Queue",
     };
-    let toggle = Rect::from_min_size(bounds.right_top() + vec2(-136., 10.), vec2(136., 32.));
-    let mut hint = format!("{label}   ·   {count} queued");
-    if mode == Processing::Running && state.library.active() {
-        if state.library.can_pause_exit() {
-            if components::action(
-                ui,
-                toggle.translate(vec2(-134., 0.)),
-                "Pause both",
-                None,
-                false,
-                colors,
-            ) {
-                state.library.pause_queue();
-                state.library.pause();
-                ui.ctx().request_repaint();
-            }
-        } else {
-            hint = "Pause Queue keeps this file running. Safe resume unconfirmed.".into();
-        }
-    }
-    let area = Rect::from_min_max(
-        bounds.left_top() + vec2(0., 10.),
-        pos2(
-            toggle.left()
-                - if state.library.can_pause_exit() && mode == Processing::Running {
-                    145.
-                } else {
-                    10.
-                },
-            toggle.bottom(),
-        ),
+    let toggle = Rect::from_min_size(bounds.right_top() + vec2(-128., 9.), vec2(128., 32.));
+    let button = |x: f32, width: f32| {
+        Rect::from_min_size(pos2(bounds.left() + x, toggle.top()), vec2(width, 32.))
+    };
+    let limit = lib.limit();
+    let wide = bounds.width() > 745.;
+    let (caption, x) = if wide {
+        ("Simultaneous downloads", 172.)
+    } else {
+        ("Simultaneous", 98.)
+    };
+    ui.painter().text(
+        button(0., x).left_center(),
+        Align2::LEFT_CENTER,
+        caption,
+        theme::SMALL,
+        colors.secondary,
     );
-    components::clipped(ui, area, &hint, theme::SMALL, colors.secondary, &hint);
+    if components::action(ui, button(x, 29.), "−", None, false, colors) {
+        lib.set_limit(limit - 1)
+    }
+    if components::action(ui, button(x + 59., 29.), "+", None, false, colors) {
+        lib.set_limit(limit + 1)
+    }
+    ui.painter().text(
+        button(x + 29., 30.).center(),
+        Align2::CENTER_CENTER,
+        lib.limit(),
+        theme::SMALL,
+        colors.text,
+    );
+    let active = format!("Active {}/{}", lib.slots(), lib.limit());
+    let info = if wide {
+        format!("{active}   ·   {} queued", lib.schedule.len())
+    } else {
+        active
+    };
+    let left = toggle.left() - 207.;
+    components::clipped(
+        ui,
+        Rect::from_min_max(button(x + 102., 0.).min, pos2(left - 4., toggle.bottom())),
+        &info,
+        theme::SMALL,
+        colors.secondary,
+        &info,
+    );
+    let group = Rect::from_min_size(pos2(left, toggle.top()), vec2(94., 32.));
+    if components::action(ui, group, "Pause All", None, false, colors) {
+        let n = lib.pause_all();
+        state.folder_error = (n > 0).then_some(
+ "Some files cannot safely pause yet. Keep downloading or cancel those files individually.",
+ );
+        ui.ctx().request_repaint()
+    }
+    if components::action(
+        ui,
+        group.translate(vec2(100., 0.)),
+        "Resume All",
+        None,
+        false,
+        colors,
+    ) {
+        lib.resume_all();
+        ui.ctx().request_repaint()
+    }
     if components::action(ui, toggle, action, None, false, colors) {
         if mode == Processing::Running {
             state.library.pause_queue();

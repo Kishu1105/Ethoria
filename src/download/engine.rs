@@ -3,6 +3,7 @@ use super::{
     PauseReason, Receipt, Record, Request, Snapshot, Status, client, filename, progress::Meter,
     range::Resource, storage::Partial,
 };
+use std::sync::{Arc, Mutex};
 use std::{collections::HashMap, thread, time::Duration};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -14,7 +15,19 @@ pub enum Stop {
     Cancel,
 }
 
+// Short backoffs retain their assignment. A long backoff may lend its
+// slot, but the worker then has to await a fresh grant before reconnecting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    Assigned,
+    Sleeping,
+    Requested,
+}
+pub const LEND_SECONDS: u64 = 10;
 struct Job {
+    host: watch::Sender<String>,
+    grant: Option<Arc<tokio::sync::Notify>>,
+    hosts: super::retry::Hosts,
     id: u64,
     writer: Option<crate::persistence::Writer>,
     replacement: Option<reqwest::Url>,
@@ -25,7 +38,10 @@ struct Job {
 }
 
 pub struct Attempt {
-    generation: u64,
+    pub slot: Slot,
+    grant: Option<Arc<tokio::sync::Notify>>,
+    pub generation: u64,
+    pub host: watch::Receiver<String>,
     pub wake: std::sync::Arc<tokio::sync::Notify>,
     pub id: u64,
     updates: watch::Receiver<Snapshot>,
@@ -33,6 +49,14 @@ pub struct Attempt {
 }
 
 impl Attempt {
+    pub fn admit(&mut self) {
+        assert!(self.slot == Slot::Requested);
+        self.slot = Slot::Assigned;
+        self.grant.as_ref().unwrap().notify_one();
+    }
+    pub fn controllable(&self) -> bool {
+        self.stop.is_some()
+    }
     pub fn stop(&mut self, command: Stop) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(command);
@@ -56,6 +80,15 @@ impl Attempt {
             return true;
         }
         if !matches!(current.status, Status::Pausing | Status::Cancelling) {
+            if self.grant.is_some()
+                && let Status::Waiting(n, _) = latest.status
+            {
+                if n == 0 {
+                    self.slot = Slot::Requested
+                } else if n >= LEND_SECONDS {
+                    self.slot = Slot::Sleeping
+                }
+            }
             current.clone_from(&latest);
         }
         false
@@ -84,14 +117,12 @@ impl Cleanup {
 
 #[derive(Default)]
 pub struct Engine {
+    pub hosts: super::retry::Hosts,
     generation: u64,
     queue: Option<mpsc::Sender<Job>>,
     cleanup: Option<mpsc::Sender<Discard>>,
 }
 impl Engine {
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
     pub fn discard(&mut self, record: &Record, remove: bool) -> Option<Cleanup> {
         self.ensure_worker()?;
         let id = record.id;
@@ -113,7 +144,7 @@ impl Engine {
     }
     fn ensure_worker(&mut self) -> Option<()> {
         if self.queue.as_ref().is_none_or(|q| q.is_closed()) {
-            let (tx, rx) = mpsc::channel(1);
+            let (tx, rx) = mpsc::channel(8);
             let (cleanup, commands) = mpsc::channel(1);
             if thread::Builder::new()
                 .name("ethoria-transfer".into())
@@ -132,6 +163,7 @@ impl Engine {
         record: &mut Record,
         writer: Option<crate::persistence::Writer>,
         replacement: Option<reqwest::Url>,
+        lend: bool,
     ) -> Option<Attempt> {
         if self.ensure_worker().is_none() {
             record.current.status = Status::Failed(WORKER_ERROR);
@@ -141,7 +173,14 @@ impl Engine {
         let (events, updates) = watch::channel(record.current.clone());
         let (stop, rx) = oneshot::channel();
         let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+        let host =
+            super::retry::host(replacement.as_ref().unwrap_or(&record.request.url)).to_owned();
+        let (report_host, host) = watch::channel(host);
+        let grant = lend.then(|| Arc::new(tokio::sync::Notify::new()));
         let job = Job {
+            host: report_host,
+            grant: grant.clone(),
+            hosts: self.hosts.clone(),
             writer,
             replacement,
             wake: wake.clone(),
@@ -156,6 +195,9 @@ impl Engine {
         }
         self.generation = self.generation.wrapping_add(1);
         Some(Attempt {
+            grant,
+            slot: Slot::Assigned,
+            host,
             generation: self.generation,
             wake,
             id: record.id,
@@ -172,8 +214,8 @@ struct Saved {
     sealed: bool,
 }
 
-fn discard(saved: &mut HashMap<u64, Saved>, command: Discard) {
-    let status = match saved.remove(&command.id) {
+fn discard(saved: Option<Saved>, command: Discard) {
+    let status = match saved {
         Some(entry) => {
             let check = match command.restore {
                 Some((folder, stamp)) => entry.file.verify(&folder, stamp.offset).map(|_| ()),
@@ -195,7 +237,9 @@ fn discard(saved: &mut HashMap<u64, Saved>, command: Discard) {
 }
 
 fn worker(mut queue: mpsc::Receiver<Job>, mut cleanup: mpsc::Receiver<Discard>) {
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+    let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(12)
         .enable_all()
         .build()
     else {
@@ -203,105 +247,110 @@ fn worker(mut queue: mpsc::Receiver<Job>, mut cleanup: mpsc::Receiver<Discard>) 
     };
     runtime.block_on(async {
         let client = client::build();
-        // This thread is the only owner of file handles. Parked entries have
-        // no network task, timer or per-download thread.
-        let mut saved = HashMap::new();
+        let saved = Arc::new(Mutex::new(HashMap::new()));
         loop {
-            let mut job = tokio::select! {
-                Some(c)=cleanup.recv()=>{discard(&mut saved,c);continue},
-                next=queue.recv()=>match next{Some(job)=>job,None=>break},
-            };
-            let mut snapshot = job.events.borrow().clone();
-            snapshot.hold_queue = false;
-            let mut retained = saved.remove(&job.id);
-            let resuming = snapshot.status == Status::Resuming;
-            if resuming {
-                job.events.send_modify(|s| {
-                    s.status = Status::Verifying;
-                    s.progress.rate = 0;
-                });
+            tokio::select! {
+                Some(c)=cleanup.recv()=>{
+                    let parked=saved.lock().unwrap().remove(&c.id);
+                    tokio::task::spawn_blocking(move||discard(parked,c));
+                },
+                next=queue.recv()=>match next{
+                    Some(job)=>{tokio::spawn(process(job,client.clone(),saved.clone()));},
+                    None=>break
+                },
             }
-            if retained.is_none()
-                && let Some(r) = &snapshot.receipt
-                && let Some(resource) = Resource::restore(&r.remote)
-                && let Ok(file) = Partial::reopen(&job.request.folder, &r.stamp, r.offset)
-            {
-                retained = Some(Saved {
-                    file,
-                    resource,
-                    offset: r.offset,
-                    sealed: r.sealed,
-                });
-            }
-            let saving_again = snapshot.status == Status::Pausing;
-            if !resuming && !saving_again {
-                // A confirmed restart can discard a verified file only.
-                if let Some(old) = retained.take()
-                    && old.file.verify(&job.request.folder, old.offset).is_ok()
-                {
-                    let _ = old.file.discard();
-                }
-                snapshot.receipt = None;
-            }
-            let result = if saving_again && !retained.as_ref().is_some_and(|s| s.sealed) {
-                if let Some(entry) = retained.as_mut() {
-                    pause(entry, &mut snapshot, entry.resource.pause_reason())
-                } else {
-                    Err(WORKER_ERROR)
-                }
-            } else {
-                match &client {
-                    Ok(client) => {
-                        let future = transfer::run(client, &mut job, &mut snapshot, &mut retained);
-                        tokio::pin!(future);
-                        loop {
-                            tokio::select! {
-                                Some(c)=cleanup.recv()=>discard(&mut saved,c),
-                                result=&mut future=>break result,
-                            }
-                        }
-                    }
-                    Err(message) => Err(*message),
-                }
-            };
-            snapshot.status = result.unwrap_or_else(Status::Failed);
-            snapshot.progress.rate = 0;
-            if matches!(snapshot.status, Status::Paused(_))
-                && matches!(job.stop.try_recv(), Ok(Stop::Cancel))
-            {
-                snapshot.status = Status::Cancelled;
-            }
-            if let Some(mut entry) = retained {
-                if matches!(snapshot.status, Status::Paused(_)) && snapshot.persistent {
-                    match entry.file.checkpoint(&job.request.folder, entry.offset) {
-                        Ok(stamp) => {
-                            snapshot.receipt = Some(std::sync::Arc::new(Receipt {
-                                stamp,
-                                sealed: entry.sealed,
-                                offset: entry.offset,
-                                remote: entry.resource.export(),
-                            }))
-                        }
-                        Err(e) => {
-                            snapshot.status = Status::Unsaved(e);
-                        }
-                    }
-                }
-                if matches!(snapshot.status, Status::Paused(_) | Status::Unsaved(_)) {
-                    saved.insert(job.id, entry);
-                } else if snapshot.status == Status::Cancelled
-                    && let Err(reason) = entry.file.discard()
-                {
-                    snapshot.status = Status::Failed(reason);
-                }
-            }
-            if !matches!(snapshot.status, Status::Paused(_)) {
-                snapshot.receipt = None;
-            }
-            job.events.send_replace(snapshot);
         }
     });
     runtime.shutdown_timeout(Duration::from_secs(1));
+}
+
+// The library bounds tasks by live attempt channels. Only handoffs of
+// parked handles take this lock, never disk or network operations.
+async fn process(
+    mut job: Job,
+    client: Result<reqwest::Client, &'static str>,
+    saved: Arc<Mutex<HashMap<u64, Saved>>>,
+) {
+    let mut snapshot = job.events.borrow().clone();
+    snapshot.hold_queue = None;
+    let mut retained = saved.lock().unwrap().remove(&job.id);
+    let resuming = snapshot.status == Status::Resuming;
+    if resuming {
+        job.events.send_modify(|s| {
+            s.status = Status::Verifying;
+            s.progress.rate = 0;
+        });
+    }
+    if retained.is_none()
+        && let Some(r) = &snapshot.receipt
+        && let Some(resource) = Resource::restore(&r.remote)
+        && let Ok(file) =
+            tokio::task::block_in_place(|| Partial::reopen(&job.request.folder, &r.stamp, r.offset))
+    {
+        retained = Some(Saved {
+            file,
+            resource,
+            offset: r.offset,
+            sealed: r.sealed,
+        });
+    }
+    let saving_again = snapshot.status == Status::Pausing;
+    if !resuming && !saving_again {
+        // A confirmed restart can discard a verified file only.
+        if let Some(old) = retained.take()
+            && old.file.verify(&job.request.folder, old.offset).is_ok()
+        {
+            let _ = old.file.discard();
+        }
+        snapshot.receipt = None;
+    }
+    let result = if saving_again && !retained.as_ref().is_some_and(|s| s.sealed) {
+        if let Some(entry) = retained.as_mut() {
+            pause(entry, &mut snapshot, entry.resource.pause_reason())
+        } else {
+            Err(WORKER_ERROR)
+        }
+    } else {
+        match &client {
+            Ok(client) => transfer::run(client, &mut job, &mut snapshot, &mut retained).await,
+            Err(message) => Err(*message),
+        }
+    };
+    snapshot.status = result.unwrap_or_else(Status::Failed);
+    snapshot.progress.rate = 0;
+    if matches!(snapshot.status, Status::Paused(_))
+        && matches!(job.stop.try_recv(), Ok(Stop::Cancel))
+    {
+        snapshot.status = Status::Cancelled;
+    }
+    if let Some(mut entry) = retained {
+        if matches!(snapshot.status, Status::Paused(_)) && snapshot.persistent {
+            match entry.file.checkpoint(&job.request.folder, entry.offset) {
+                Ok(stamp) => {
+                    snapshot.receipt = Some(std::sync::Arc::new(Receipt {
+                        stamp,
+                        sealed: entry.sealed,
+                        offset: entry.offset,
+                        remote: entry.resource.export(),
+                    }))
+                }
+                Err(e) => {
+                    snapshot.status = Status::Unsaved(e);
+                }
+            }
+        }
+        if matches!(snapshot.status, Status::Paused(_) | Status::Unsaved(_)) {
+            saved.lock().unwrap().insert(job.id, entry);
+        } else if snapshot.status == Status::Cancelled
+            && let Err(reason) = entry.file.discard()
+        {
+            snapshot.status = Status::Failed(reason);
+        }
+    }
+    if !matches!(snapshot.status, Status::Paused(_)) {
+        snapshot.receipt = None;
+    }
+    job.events.send_replace(snapshot);
 }
 
 fn pause(entry: &mut Saved, s: &mut Snapshot, reason: PauseReason) -> Result<Status, &'static str> {
@@ -315,4 +364,37 @@ fn pause(entry: &mut Saved, s: &mut Snapshot, reason: PauseReason) -> Result<Sta
         reason
     };
     Ok(Status::Paused(reason))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stale_generation_and_lost_worker_release_only_owned_slot() {
+        let request = Request {
+            folder: std::path::PathBuf::new(),
+            edited: None,
+            url: "https://example.org/archive.zip".parse().unwrap(),
+        };
+        let mut state = Snapshot::new(&request);
+        let (tx, updates) = watch::channel(state.clone());
+        let mut attempt = Attempt {
+            generation: 7,
+            slot: Slot::Assigned,
+            grant: None,
+            host: watch::channel("example.org".to_owned()).1,
+            wake: Arc::default(),
+            id: 42,
+            updates,
+            stop: None,
+        };
+        tx.send_modify(|s| s.status = Status::Downloading);
+        assert!(!attempt.poll(&mut state, 6));
+        assert_eq!(state.status, Status::Connecting);
+        assert!(!attempt.poll(&mut state, 7));
+        assert_eq!(state.status, Status::Downloading);
+        drop(tx);
+        assert!(attempt.poll(&mut state, 7));
+        assert_eq!(state.status, Status::Failed(WORKER_ERROR));
+    }
 }

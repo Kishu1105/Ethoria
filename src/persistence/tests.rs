@@ -15,7 +15,7 @@ fn sample(dir: &Path, id: u64, status: Status) -> Record {
             .unwrap(),
         },
         current: Snapshot {
-            hold_queue: false,
+            hold_queue: None,
             persistent: true,
             source: None,
             not_before: 0,
@@ -55,6 +55,7 @@ fn migration_preferences_destinations_and_exclusive_session() {
         size: Some([1040., 680.]),
         position: Some([15., 57.]),
         maximized: true,
+        simultaneous: None,
         fallback: false,
     };
     db.preferences(&p).unwrap();

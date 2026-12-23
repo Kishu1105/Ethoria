@@ -1,5 +1,5 @@
 //! The scheduler owns only the FIFO of waiting IDs. The library owns records
-//! and the engine owns the single active attempt. No tasks or timers per row.
+//! and the engine owns per-attempt channels. No tasks or timers per row.
 use crate::download::{Record, filename};
 use reqwest::Url;
 use std::{
@@ -109,12 +109,12 @@ impl Scheduler {
         ))
     }
     // Only called on a command, completion, or commit acknowledgement.
-    pub fn claim(&mut self, in_flight: usize) -> Option<u64> {
-        const SLOTS: usize = 1;
-        if self.closing || !self.running() || in_flight >= SLOTS || self.ids.is_empty() {
+    pub fn claim(&mut self, id: u64) -> Option<u64> {
+        if self.closing || !self.running() {
             return None;
         }
-        Some(self.remove(0))
+        let index = *self.positions.get(&id)?;
+        Some(self.remove(index))
     }
 }
 

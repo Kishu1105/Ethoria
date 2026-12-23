@@ -29,13 +29,99 @@ fn retry_after(value: &str, now: u64) -> Option<u64> {
             .as_millis() as u64,
     )
 }
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+pub fn host(url: &reqwest::Url) -> &str {
+    url.host_str().unwrap_or_default().trim_end_matches('.')
+}
+pub const PER_HOST: usize = 3;
+struct Gate {
+    permits: Arc<Semaphore>,
+    until: AtomicU64,
+}
+#[derive(Default, Clone)]
+pub struct Hosts(Arc<Mutex<HashMap<String, Arc<Gate>>>>);
+impl Hosts {
+    pub fn deadline(&self, hostname: &str) -> u64 {
+        self.0
+            .lock()
+            .unwrap()
+            .get(hostname)
+            .map_or(0, |g| g.until.load(Ordering::Acquire))
+    }
+    fn gate(&self, url: &reqwest::Url) -> Arc<Gate> {
+        let key = host(url);
+        let mut map = self.0.lock().unwrap();
+        if let Some(g) = map.get(key) {
+            return g.clone();
+        }
+        let now = now_ms();
+        map.retain(|_, g| Arc::strong_count(g) > 1 || g.until.load(Ordering::Relaxed) > now);
+        let g = Arc::new(Gate {
+            permits: Arc::new(Semaphore::new(PER_HOST)),
+            until: AtomicU64::new(0),
+        });
+        map.insert(key.to_owned(), g.clone());
+        g
+    }
+}
 #[derive(Default)]
 pub struct Backoff {
+    report: Option<tokio::sync::watch::Sender<String>>,
+    hosts: Hosts,
+    lease: Option<(Arc<Gate>, OwnedSemaphorePermit)>,
     attempts: usize,
     transient: bool,
     pub until: u64,
 }
 impl Backoff {
+    pub fn new(hosts: Hosts, report: tokio::sync::watch::Sender<String>) -> Self {
+        Self {
+            hosts,
+            report: Some(report),
+            ..Self::default()
+        }
+    }
+    pub fn release(&mut self) {
+        self.lease = None;
+    }
+    // Release before following redirects, including cycles across saturated hosts.
+    pub async fn enter(&mut self, url: &reqwest::Url) {
+        self.release();
+        if let Some(report) = &self.report {
+            let target = host(url);
+            report.send_if_modified(|current| {
+                if current == target {
+                    return false;
+                }
+                target.clone_into(current);
+                true
+            });
+        }
+        let g = self.hosts.gate(url);
+        loop {
+            let permit = g
+                .permits
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("host gate stays open");
+            let remaining = g.until.load(Ordering::Acquire).saturating_sub(now_ms());
+            if remaining == 0 {
+                self.lease = Some((g, permit));
+                return;
+            }
+            drop(permit);
+            tokio::time::sleep(Duration::from_millis(remaining.min(60000))).await;
+        }
+    }
     pub fn network(&mut self, e: &reqwest::Error) -> &'static str {
         let msg = super::client::network_error(e);
         self.transient = retryable(e, msg);
@@ -55,6 +141,12 @@ impl Backoff {
                 .filter_map(|v| retry_after(v.to_str().ok()?, now_ms()))
                 .max()
                 .unwrap_or_default();
+            if status == 429
+                && let Some((gate, _)) = &self.lease
+            {
+                gate.until
+                    .fetch_max(self.until.max(now_ms() + 1000), Ordering::Release);
+            }
         }
     }
     pub fn exhausted(&self) -> bool {

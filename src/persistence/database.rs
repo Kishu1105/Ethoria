@@ -419,7 +419,7 @@ fn decode(row: &rusqlite::Row<'_>, id: u64) -> Result<Record> {
                     .is_none_or(|n| filename::validate(n).is_ok())
         });
     let mut snap = Snapshot {
-        hold_queue: false,
+        hold_queue: None,
         persistent: true,
         source: None,
         not_before: 0,

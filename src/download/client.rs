@@ -32,6 +32,7 @@ pub async fn get(
 ) -> Result<Response, &'static str> {
     let mut url = original.clone();
     for _ in 0..=10 {
+        retry.enter(&url).await;
         let response = client
             .get(url.clone())
             .header(header::ACCEPT_ENCODING, "identity")

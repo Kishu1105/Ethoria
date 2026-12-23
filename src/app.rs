@@ -95,7 +95,7 @@ pub struct AppState {
     pub pending: Option<folders::Pending>,
     pub startup_error: Option<Fault>,
     changed: Option<Instant>,
-    pub pause_exit: bool,
+    pub pause_exit: Vec<u64>,
 }
 
 impl Default for AppState {
@@ -116,7 +116,7 @@ impl Default for AppState {
             pending: None,
             startup_error: None,
             changed: None,
-            pause_exit: false,
+            pause_exit: Vec::new(),
         }
     }
 }
@@ -143,7 +143,7 @@ impl AppState {
                 .filter(|r| matches!(r.current.status, Status::Completed | Status::Missing))
                 .count()
                 + hidden.map_or(0, |h| h.completed),
-            active: usize::from(self.library.active()),
+            active: self.library.attempts(),
             paused: self
                 .library
                 .records()
@@ -225,6 +225,9 @@ impl AppState {
         self.library
             .set_closing(closing || !matches!(self.exit, Exit::Open));
         self.library.poll();
+        if let Some(delay) = self.library.next_wake() {
+            ctx.request_repaint_after(delay)
+        }
         if self.library.journal.is_some() {
             if matches!(self.exit, Exit::Force) {
                 return;
@@ -242,7 +245,7 @@ impl AppState {
             }
             if self.library.unsaved().is_some() {
                 self.exit = Exit::Open;
-                self.pause_exit = false;
+                self.pause_exit.clear();
                 return;
             }
             if let Some(j) = self.library.journal.as_mut() {
@@ -253,7 +256,7 @@ impl AppState {
                 }
                 if j.error.is_some() {
                     self.exit = Exit::Open;
-                    self.pause_exit = false;
+                    self.pause_exit.clear();
                     return;
                 }
             }
@@ -269,16 +272,16 @@ impl AppState {
                 && !self.library.cleaning()
                 && !self.library.saving()
             {
-                if self.pause_exit
-                    && self.library.records().first().is_some_and(|r| {
-                        !matches!(
+                if self.library.records().iter().any(|r| {
+                    self.pause_exit.contains(&r.id)
+                        && !matches!(
                             r.current.status,
-                            Status::Paused(PauseReason::Ready) | Status::Completed
+                            Status::Paused(PauseReason::Ready | PauseReason::Start)
+                                | Status::Completed
                         )
-                    })
-                {
+                }) {
                     self.exit = Exit::Open;
-                    self.pause_exit = false;
+                    self.pause_exit.clear();
                     self.folder_error =
                         Some("Could not safely pause. Check the download before exiting.");
                 } else {

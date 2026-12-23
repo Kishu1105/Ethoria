@@ -173,6 +173,7 @@ impl Resource {
         {
             return Err(REFUSED);
         }
+        retry.enter(url).await;
         let mut response = client
             .get(url.clone())
             .header(header::ACCEPT_ENCODING, "identity")
@@ -224,6 +225,7 @@ impl Resource {
         let validator = self.validator.as_ref().ok_or(Restart(NO_VALIDATOR))?;
         // Redirects are disabled. Never forward the validator or an offset to
         // another URL, even if that URL happens to return an identical ETag.
+        retry.enter(&self.url).await;
         let response = client
             .get(self.url.clone())
             .header(header::ACCEPT_ENCODING, "identity")

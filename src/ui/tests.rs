@@ -265,7 +265,7 @@ fn paused_row_counts_idle_filter_remove_warning_and_shutdown() {
         thread::sleep(Duration::from_millis(15));
         app.frame(vec![]);
     }
-    app.click(pos2(1036., 352.));
+    app.click(pos2(1036., 397.));
     while app.state.library.active() {
         assert!(Instant::now() < deadline);
         app.frame(vec![]);
@@ -288,7 +288,7 @@ fn paused_row_counts_idle_filter_remove_warning_and_shutdown() {
             .any(|s| s.contains("Paused") && s.contains("0 B/s"))
     );
     assert!(app.labels.iter().any(|s| s == "50.0%"));
-    app.click(pos2(1146., 352.));
+    app.click(pos2(1146., 397.));
     assert!(matches!(app.state.confirm, Some(Confirm::Remove(_))));
     assert!(app.labels.iter().any(|s| s.contains("discards")));
     app.state.confirm = None;
@@ -381,7 +381,7 @@ fn retry_wait_and_review_saved_at_minimum_and_default_size() {
             .any(|s| s == "Retry now" || s.contains("ETA"))
     );
     assert_eq!(app.state.library.rate(), 0);
-    app.click(pos2(1036., 352.));
+    app.click(pos2(1036., 397.));
     while app.state.library.active() || app.state.library.saving() {
         step(&mut app)
     }
@@ -554,6 +554,7 @@ fn enqueue_during_transfer_and_pause_and_exit_preserves_waiting_row() {
     while app.state.library.saving() {
         step(&mut app)
     }
+    app.state.library.set_limit(1);
     assert!(app.state.library.start(Request {
         url: format!("http://{host}/first.zip").parse().unwrap(),
         folder: dir.path().into(),
@@ -569,7 +570,7 @@ fn enqueue_during_transfer_and_pause_and_exit_preserves_waiting_row() {
     assert_eq!(app.state.category, Category::Queued);
     assert!(app.state.library.active());
     assert_eq!(app.state.library.schedule.len(), 1);
-    assert!(app.labels.iter().any(|s| s == "Pause both"));
+    assert!(app.labels.iter().any(|s| s == "Pause All"));
     app.click_text("Pause Queue");
     assert!(app.state.library.active());
     assert!(!app.state.library.schedule.running());
@@ -645,4 +646,41 @@ fn thousand_queued_rows_render_only_visible_items_and_idle() {
     let visible = app.labels.iter().filter(|s| s.contains("of 1000")).count();
     assert!((1..=8).contains(&visible));
     assert!(!app.state.library.active());
+}
+
+#[test]
+fn simultaneous_controls_fit_minimum_and_default_windows() {
+    let mut app = Dashboard::new();
+    for small in [false, true] {
+        app.minimum_size = small;
+        app.frame(vec![]);
+        app.click_text("+");
+        assert_eq!(app.state.library.limit(), 4);
+        app.click_text("−");
+        assert_eq!(app.state.library.limit(), 3);
+        let mut right = 0.;
+        for label in [
+            "−",
+            "+",
+            "Active 0/3",
+            "Pause All",
+            "Resume All",
+            "Pause Queue",
+        ] {
+            let rect = app
+                .text_boxes
+                .iter()
+                .find(|(text, _)| {
+                    text == label || (label == "Active 0/3" && text.starts_with(label))
+                })
+                .unwrap_or_else(|| panic!("missing {label}"))
+                .1;
+            assert!(rect.left() > right && rect.right() <= if small { 900. } else { 1200. });
+            right = rect.right();
+        }
+        app.click_text("Pause All");
+        assert!(!app.state.library.schedule.running());
+        app.click_text("Resume All");
+        assert!(app.state.library.schedule.running());
+    }
 }

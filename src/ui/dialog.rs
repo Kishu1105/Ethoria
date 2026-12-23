@@ -327,8 +327,8 @@ pub fn show(ctx: &Context, state: &mut AppState, colors: Palette, opening: bool)
                 .collect();
             state.library.enqueue(requests, start)
         } else if let Some(request) = draft.request() {
-            if add {
-                state.library.enqueue(vec![request], false)
+            if add || !state.library.fits(&request.url) {
+                state.library.enqueue(vec![request], start)
             } else if state.library.start(request) {
                 Ok(())
             } else {
@@ -464,7 +464,7 @@ pub fn exit(ctx: &Context, state: &mut AppState, colors: Palette) {
             )
         } else {
             (
-                "Download in progress",
+                "Downloads in progress",
                 "Cancelling discards the partial file. Retry starts from zero.",
             )
         };
@@ -537,9 +537,14 @@ fn persistent_exit(ctx: &Context, state: &mut AppState, colors: Palette) {
         ui.set_width(475.);
         ui.label(
             RichText::new(if waiting {
-                "Saving before exit…"
+                "Saving before exit…".to_owned()
             } else {
-                "Download in progress"
+                format!(
+                    "{} active   ·   {} queued   ·   {} paused",
+                    state.library.attempts(),
+                    state.library.schedule.len(),
+                    state.counts().paused
+                )
             })
             .font(theme::strong(theme::TITLE))
             .color(colors.text),
@@ -548,11 +553,11 @@ fn persistent_exit(ctx: &Context, state: &mut AppState, colors: Palette) {
         ui.label(if slow {
             "Saving is taking longer than expected. Return to check progress."
         } else if waiting {
-            "Waiting for the file and history to finish saving."
+            "Waiting for files and history to finish saving."
         } else if allow {
             "Resume depends on the server still providing the same file."
         } else {
-            "Safe resume is unconfirmed. Cancelling discards the active download."
+            "Some files cannot safely pause. Cancelling discards active progress."
         });
         ui.add_space(20.);
         if !waiting || slow {
@@ -561,13 +566,15 @@ fn persistent_exit(ctx: &Context, state: &mut AppState, colors: Palette) {
                     ui.close()
                 }
                 if !waiting && allow && ui.button("Pause and exit").clicked() {
-                    state.library.pause();
-                    state.pause_exit = true;
+                    state.pause_exit = state.library.active_ids();
+                    for &id in &state.pause_exit {
+                        state.library.pause_id(id)
+                    }
                     state.exit = Exit::Waiting(std::time::Instant::now());
                 }
-                if !waiting && ui.button("Cancel download and exit").clicked() {
+                if !waiting && ui.button("Cancel active and exit").clicked() {
                     state.library.cancel();
-                    state.pause_exit = false;
+                    state.pause_exit.clear();
                     state.exit = Exit::Waiting(std::time::Instant::now());
                 }
             });
@@ -575,7 +582,7 @@ fn persistent_exit(ctx: &Context, state: &mut AppState, colors: Palette) {
     });
     if response.should_close() {
         state.exit = Exit::Open;
-        state.pause_exit = false
+        state.pause_exit.clear()
     }
     if matches!(state.exit, Exit::Waiting(_)) {
         ctx.request_repaint_after(std::time::Duration::from_millis(80))

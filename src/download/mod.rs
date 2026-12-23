@@ -111,9 +111,15 @@ impl Status {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum Hold {
+    Network,
+    Destination,
+    Journal,
+}
 #[derive(Clone)]
 pub struct Snapshot {
-    pub hold_queue: bool,
+    pub hold_queue: Option<Hold>,
     pub source: Option<Url>,
     pub not_before: u64,
     pub receipt: Option<std::sync::Arc<Receipt>>,
@@ -132,7 +138,7 @@ impl Snapshot {
     }
     fn new(request: &Request) -> Self {
         Self {
-            hold_queue: false,
+            hold_queue: None,
             receipt: None,
             source: None,
             not_before: 0,
@@ -177,7 +183,10 @@ pub struct Library {
     records: Vec<Record>,
     next_id: u64,
     engine: engine::Engine,
-    active: Option<engine::Attempt>,
+    active: std::collections::HashMap<u64, engine::Attempt>,
+    limit: Option<u8>,
+    pending_resumes: Vec<u64>,
+    queue_deadline: Option<u64>,
     cleanup: Option<engine::Cleanup>,
 }
 
@@ -185,6 +194,7 @@ impl Library {
     pub fn restore(journal: Journal, next_id: u64) -> Self {
         Self {
             restoring: true,
+            limit: journal.prefs.simultaneous,
             journal: Some(journal),
             next_id,
             ..Default::default()
@@ -248,7 +258,7 @@ impl Library {
         })
     }
     pub fn retry_save(&mut self, id: u64) {
-        if self.active() {
+        if self.slots() >= self.limit() || self.active.len() >= 8 {
             return;
         }
         if let Some(r) = self
@@ -257,18 +267,22 @@ impl Library {
             .find(|r| r.id == id && matches!(r.current.status, Status::Unsaved(_)))
         {
             r.current.status = Status::Pausing;
-            self.active = self
-                .engine
-                .submit(r, self.journal.as_ref().map(Journal::writer), None);
+            if let Some(a) =
+                self.engine
+                    .submit(r, self.journal.as_ref().map(Journal::writer), None, false)
+            {
+                self.active.insert(a.generation, a);
+            }
         }
     }
     pub fn can_pause_exit(&self) -> bool {
         self.journal.is_some()
-            && self.records.iter().any(|r| {
-                matches!(r.current.status, Status::Downloading | Status::Waiting(..))
-                    && r.current.progress.bytes > 0
-                    && r.current.can_pause_exit
-            })
+            && self.active()
+            && self
+                .records
+                .iter()
+                .filter(|r| r.current.status.active())
+                .all(Self::pausable)
     }
     fn persist(&mut self, id: u64) {
         if let Some(j) = &mut self.journal
@@ -289,13 +303,16 @@ impl Library {
     fn submit_with(&mut self, mut record: Record, replacement: Option<Url>) {
         let id = record.id;
         record.current.persistent = self.journal.is_some();
-        self.active = self.engine.submit(
+        let attempt = self.engine.submit(
             &mut record,
             self.journal.as_ref().map(Journal::writer),
             replacement,
+            self.limit() > 1,
         );
         self.records.insert(0, record);
-        if self.active.is_none() {
+        if let Some(a) = attempt {
+            self.active.insert(a.generation, a);
+        } else {
             self.persist(id)
         }
     }
@@ -340,16 +357,24 @@ impl Library {
         &self.records
     }
     pub fn active(&self) -> bool {
-        self.active.is_some()
+        !self.active.is_empty()
     }
     pub fn rate(&self) -> u64 {
         self.records
             .iter()
-            .find(|r| r.current.status == Status::Downloading)
-            .map_or(0, |r| r.current.progress.rate)
+            .filter(|r| r.current.status == Status::Downloading)
+            .map(|r| r.current.progress.rate)
+            .fold(0, u64::saturating_add)
     }
     pub fn start(&mut self, request: Request) -> bool {
-        if self.active() {
+        if !self.fits(&request.url)
+            || self.records.iter().any(|r| {
+                (r.current.status.active() || r.current.status == Status::Queued)
+                    && r.request.url == request.url
+                    && r.request.edited == request.edited
+                    && r.request.folder == request.folder
+            })
+        {
             return false;
         }
         if self.next_id >= i64::MAX as u64 - 1 {
@@ -365,7 +390,7 @@ impl Library {
         true
     }
     pub fn retry(&mut self, id: u64) {
-        if self.active() || self.journal.as_ref().is_some_and(|j| j.pending(id)) {
+        if !self.can_launch(id) || self.journal.as_ref().is_some_and(|j| j.pending(id)) {
             return;
         }
         if let Some(index) = self.records.iter().position(|r| {
@@ -388,8 +413,13 @@ impl Library {
         self.cleanup.is_some()
     }
 
+    #[cfg(test)]
     pub fn pause(&mut self) {
-        if let Some(attempt) = &mut self.active
+        assert_eq!(self.active.len(), 1);
+        self.pause_id(self.active.values().next().unwrap().id)
+    }
+    pub fn pause_id(&mut self, id: u64) {
+        if let Some(attempt) = self.active.values_mut().find(|a| a.id == id)
             && let Some(record) = self.records.iter_mut().find(|r| r.id == attempt.id)
             && matches!(
                 record.current.status,
@@ -402,8 +432,14 @@ impl Library {
         }
     }
 
+    #[cfg(test)]
     pub fn retry_now(&self) {
-        if let Some(a) = &self.active
+        if let Some(a) = self.active.values().next() {
+            self.retry_now_id(a.id)
+        }
+    }
+    pub fn retry_now_id(&self, id: u64) {
+        if let Some(a) = self.active.values().find(|a| a.id == id)
             && self
                 .records
                 .iter()
@@ -423,7 +459,7 @@ impl Library {
         self.continue_with(id, restart, None)
     }
     fn continue_with(&mut self, id: u64, restart: bool, replacement: Option<Url>) -> bool {
-        if self.active() || self.journal.as_ref().is_some_and(|j| j.pending(id)) {
+        if self.journal.as_ref().is_some_and(|j| j.pending(id)) {
             return false;
         }
         let Some(i) = self.records.iter().position(|r| r.id == id) else {
@@ -432,6 +468,9 @@ impl Library {
         let Status::Paused(reason) = self.records[i].current.status else {
             return false;
         };
+        if !self.fits(replacement.as_ref().unwrap_or(&self.records[i].request.url)) {
+            return false;
+        }
         let current = &self.records[i].current;
         if current.not_before > retry::now_ms() {
             return false;
@@ -447,6 +486,7 @@ impl Library {
         if !restart && replacement.is_none() && matches!(reason, PauseReason::Restart(_)) {
             return false;
         }
+        self.cancel_resume(id);
         let mut record = self.records.remove(i);
         if restart || reason == PauseReason::Start {
             let receipt = record.current.receipt.take();
@@ -470,6 +510,7 @@ impl Library {
         }
     }
     pub fn discard(&mut self, id: u64, remove: bool) {
+        self.cancel_resume(id);
         if self.cleaning() {
             return;
         }
@@ -508,7 +549,15 @@ impl Library {
     }
 
     pub fn cancel(&mut self) {
-        if let Some(attempt) = &mut self.active
+        for id in self.active_ids() {
+            self.cancel_id(id)
+        }
+    }
+    pub fn cancel_id(&mut self, id: u64) {
+        if let Some(attempt) = self
+            .active
+            .values_mut()
+            .find(|a| a.id == id && a.controllable())
             && let Some(record) = self.records.iter_mut().find(|r| r.id == attempt.id)
         {
             record.current.status = Status::Cancelling;
@@ -557,23 +606,63 @@ impl Library {
                 self.persist(id)
             }
         }
-        if let Some(attempt) = &mut self.active
-            && let Some(record) = self.records.iter_mut().find(|r| r.id == attempt.id)
-            && attempt.poll(&mut record.current, self.engine.generation())
-        {
-            let id = attempt.id;
-            if let Some(source) = record.current.source.take() {
-                record.request.url = source
+        let mut done = Vec::new();
+        let mut changed = self.queue_deadline.is_some_and(|d| d <= retry::now_ms());
+        self.active.retain(|generation, attempt| {
+            let slot = attempt.slot;
+            if matches!(attempt.host.has_changed(), Ok(true)) {
+                attempt.host.mark_unchanged();
+                changed = true
             }
-            let hold = record.current.hold_queue;
-            self.active = None;
-            self.persist(id);
+            if let Some(record) = self.records.iter_mut().find(|r| r.id == attempt.id)
+                && attempt.poll(&mut record.current, *generation)
+            {
+                if let Some(source) = record.current.source.take() {
+                    record.request.url = source
+                }
+                done.push((attempt.id, record.current.hold_queue));
+                return false;
+            }
+            changed |= slot != attempt.slot;
+            true
+        });
+        if changed || !done.is_empty() {
+            let hold = done.iter().any(|&(id, h)| {
+                let Some(reason) = h else { return false };
+                let Some(file) = self.records.iter().find(|r| r.id == id) else {
+                    return true;
+                };
+                // Keep healthy destinations moving. A failed journal write
+                // still stops dispatch through the journal's own error state.
+                !self.records.iter().any(|r| {
+                    r.current.status == Status::Queued
+                        && match reason {
+                            Hold::Destination => r.request.folder != file.request.folder,
+                            Hold::Network => {
+                                retry::host(&r.request.url) != retry::host(&file.request.url)
+                            }
+                            Hold::Journal => false,
+                        }
+                })
+            });
+            for (id, _) in done {
+                if !self.records.iter().any(|r| {
+                    r.id == id
+                        && matches!(
+                            r.current.status,
+                            Status::Paused(
+                                PauseReason::Ready | PauseReason::Start | PauseReason::Retry(_)
+                            )
+                        )
+                }) {
+                    self.cancel_resume(id);
+                }
+                self.persist(id);
+            }
             if hold && self.schedule.len() > 0 {
                 self.pause_queue()
             }
-            if self.journal.is_none() {
-                self.dispatch_next()
-            }
+            self.dispatch_next();
         }
     }
 }

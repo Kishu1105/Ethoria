@@ -2,9 +2,9 @@
 
 Ethoria is a native download manager in development for Windows 10 and 11 on x64. It uses Rust 2024 and egui through eframe. The goal is reliable downloads with a responsive interface and low idle resource use.
 
-## Version 0.1.0 · Phase 4A
+## Version 0.1.0 · Phase 4B
 
-Ethoria downloads one direct HTTP or HTTPS file at a time in **Normal** mode. The first launch uses dark theme and Normal mode. Ethoria restores history, the waiting queue, theme, mode, destination and window placement on subsequent launches.
+Ethoria downloads independent HTTP and HTTPS files simultaneously in **Normal** mode. The first launch uses dark theme and Normal mode. Ethoria restores history, the waiting queue, theme, mode, destination and window placement on subsequent launches.
 
 ### Download a file
 
@@ -14,11 +14,11 @@ Ethoria downloads one direct HTTP or HTTPS file at a time in **Normal** mode. Th
 4. Keep the Windows Downloads folder or select **Browse**. The next download starts with the last submitted folder.
 5. Select **Normal** and click **Start Download**. **Prism** remains available as a preview. Acceleration is unavailable, so choose Normal explicitly to start.
 6. Follow the row for measured speed, bytes, progress and estimated time. Sizes use decimal units (1 MB = 1,000,000 bytes). A dotted track indicates an unknown total. The static waveform is decorative.
-7. Click the **Pause** icon to save your progress. Wait for **Paused** before starting another file. You can keep several files paused, with one active transfer at a time.
+7. Click the **Pause** icon to save your progress. Other files continue independently. The dashboard adds the measured rates of rows currently downloading.
 8. Choose **Resume** on a paused row to request only the remaining bytes. If the server cannot safely resume, **Restart** asks before discarding progress and downloading again. A temporary interruption can leave a resumable record.
 9. **Cancel** discards unfinished data. **Retry** starts a cancelled or failed transfer from byte zero. Removing a paused row requires confirmation.
 
-**Wait for Paused before closing.** A saved pause survives normal shutdown. When the server advertises ranges and has a safe validator, you can also select **Pause and exit** during a transfer. After relaunch, resume is manual and requires a new server check. Cancelling the active download leaves other paused downloads intact.
+**Wait for Paused before closing.** A saved pause survives normal shutdown. When the server advertises ranges and has a safe validator, you can also select **Pause and exit** during a transfer. After relaunch, resume is manual and requires a new server check. Closing offers **Pause and exit** when all active files can safely pause. Otherwise, keep the app open, use **Pause All** to save supported files, or explicitly cancel active downloads and exit. Existing paused and queued files are retained.
 
 **Clear…** removes completed history after confirmation. You can include failed and cancelled entries. Downloaded files remain on disk. Missing files can be downloaded again as fresh copies.
 
@@ -28,13 +28,15 @@ Use **Ctrl+F** to search filenames without regard to case and **Esc** to close s
 
 ### Manage the queue
 
-1. Open **New Download**. **Start Download** starts a single file when the queue is enabled and idle. Choose **Add to Queue** to save it for later. While a transfer is active, adding a file places it behind the other waiting files.
+1. Open **New Download**. **Start Download** starts a single file when the queue is enabled and a slot is free. Choose **Add to Queue** to save it for later. With a running queue, additions can start as soon as capacity allows.
 2. For a batch, select **Multiple URLs** and paste one HTTP or HTTPS link per line. Blank lines are ignored. Check the valid count and correct the indicated invalid or duplicate lines before submitting. Each link shares the selected folder and uses Normal mode. Ethoria determines the final filename when each transfer starts.
 3. Select **Queued** in the sidebar to see the waiting order. **Actions** lets you move a file up, down, to the top or to the bottom, or remove its queue record. The positions are global even when search hides other files. **Start Next** prioritizes a file without interrupting the active one. An explicitly paused queue stays paused until resumed.
 4. Choose **Start Queue** or **Resume Queue** to process waiting files in order. After restarting Ethoria, saved files wait for your instruction. A new idle queue created with **Add to Queue** also waits.
-5. **Pause Queue** prevents the next transfer from starting. The current transfer continues. **Pause both** also pauses the current file when safe resumption is supported. Manually paused and interrupted files need a separate **Resume**.
+5. **Pause Queue** stops new queue starts. Active files and their automatic retries can continue. **Pause All** also pauses eligible active transfers. Unsupported transfers keep running. **Resume Queue** leaves paused files alone. **Resume All** explicitly resumes eligible loaded pauses and restarts the queue. Review interrupted files individually.
+6. Use **−** and **+** beside **Simultaneous downloads** to choose 1–8. The setting is saved in the existing preferences. New profiles start at 3. Profiles saved before Phase 4B retain 1. Lowering the limit lets active files finish. Raising it fills available slots.
+7. **Resume** at capacity requests the next eligible slot during this session while the queue is running. The file stays safely paused across exit. Retry and confirmed restart need an available slot.
 
-Only one transfer can run. A network retry holds its slot. Completing, cancelling, saving a manual pause or reaching a permanent HTTP failure frees the slot after cleanup and the history update. Exhausted retries or a destination problem can pause the queue. Fix the problem and choose **Resume Queue**. The affected file keeps its own retry or recovery action.
+Each file uses one sequential transfer. Up to three requests can share a hostname, including redirects and Range requests. Other eligible hosts can pass a busy host without changing waiting order. HTTP 429 responses also impose a shared host cooldown. In multi-file mode a long retry wait can release a slot. Retries must regain capacity before reconnecting. A total of eight live attempts, including sleepers, bounds resources. Completing, cancelling, saving a manual pause or reaching a permanent HTTP failure frees the slot after cleanup and the history update. Exhausted retries or a destination problem can pause the queue. Fix the problem and choose **Resume Queue**. The affected file keeps its own retry or recovery action.
 
 Waiting entries have no download buffer, network request or partial file. Removing one changes the database only. Schema version 3 adds queue order and processing preferences to the existing SQLite database. URLs and destinations stay in the Windows-protected download records. Opening an older database upgrades it in place. Earlier versions of Ethoria cannot read the upgraded schema.
 
@@ -47,7 +49,7 @@ Waiting entries have no download buffer, network request or partial file. Removi
 
 ### How transfers work
 
-- A background worker starts on the first transfer. It reuses one single-thread Tokio runtime and one Reqwest client with Rustls certificate checks. GET follows up to ten redirects and refuses HTTPS downgrades. The connection timeout is 15 seconds and the read timeout is 30 seconds. There is no whole-file time limit.
+- A background worker starts on the first transfer. It reuses one Tokio runtime with two async worker threads and one Reqwest client with Rustls certificate checks. GET follows up to ten redirects and refuses HTTPS downgrades. The connection timeout is 15 seconds and the read timeout is 30 seconds. There is no whole-file time limit.
 - Each attempt has its own cancellation signal and a channel holding only the latest progress snapshot. The UI samples active transfers about five times per second. Once idle it waits for events.
 - The worker streams the response through a 256 KiB write buffer to an exclusively created `.part` file beside the destination. It requests unencoded bytes, checks any known length, flushes, syncs and verifies the stored byte count before renaming. Length checks alone cannot verify the source or detect every corruption. With no length or framing, an early clean disconnect can look like a complete response.
 - With new data, the worker checkpoints after about 5 seconds or 8 MiB, whichever comes first. It flushes and synchronizes the file, verifies identity and length, then waits for a SQLite transaction to record the offset, timestamp, protected source and incremental SHA-256 digest. Pause and controlled pause-and-exit save progress immediately. A failed transaction leaves the last committed checkpoint in force.
@@ -103,6 +105,7 @@ Set the process environment variable `ETHORIA_BENCH_DIR` to an existing scratch 
 | `src/folders.rs` | Background Windows folder lookup, selection and Explorer actions |
 | `src/download/mod.rs` | Session records, identifiers, status and user commands |
 | `src/queue/mod.rs`, `src/download/scheduling.rs` | Waiting IDs, order, batch validation, scheduling and handoff to the worker |
+| `src/queue/parallel_tests.rs` | Simultaneous request limits, forced recovery, integrity and loopback measurements |
 | `src/queue/tests.rs` | Queue behavior, scale, forced exit and five-file cross-process tests |
 | `src/download/engine.rs`, `client.rs` | Worker, cancellation, HTTP policy and error translation |
 | `src/download/engine/transfer.rs`, `retry.rs` | Checkpoints, finalization, retry limits and server delays |
@@ -122,6 +125,6 @@ Set the process environment variable `ETHORIA_BENCH_DIR` to an existing scratch 
 
 ## Planned work
 
-Configurable concurrent transfers, bandwidth controls, time-based scheduling, browser integration and adaptive Prism segmentation remain future work.
+Bandwidth controls, time-based scheduling, browser integration and adaptive Prism segmentation remain future work.
 
 No software license has been selected.

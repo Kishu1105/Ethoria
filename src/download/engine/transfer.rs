@@ -5,6 +5,7 @@ use super::{
     Stop, WORKER_ERROR, client, filename, pause,
 };
 use crate::download::{
+    Hold,
     retry::{self, Backoff},
     storage,
 };
@@ -44,7 +45,7 @@ impl Job {
         // An immediately preceding park or verified reopen already synced
         // this exact prefix. A new prefix or EOF always needs a disk barrier.
         if offset == 0 || entry.sealed || entry.offset != offset {
-            entry.file.finish_writes(offset)?;
+            tokio::task::block_in_place(|| entry.file.finish_writes(offset))?;
         }
         let mut stamp = entry.file.checkpoint(&self.request.folder, offset)?;
         stamp.allow_tail = !entry.sealed;
@@ -70,14 +71,16 @@ pub(super) async fn run(
     s: &mut Snapshot,
     retained: &mut Option<Saved>,
 ) -> Result<Status, &'static str> {
-    let mut backoff = Backoff::default();
+    let mut backoff = Backoff::new(job.hosts.clone(), job.host.clone());
     let mut resuming = s.status == Status::Resuming;
     if !resuming && retained.is_none() {
         // Save the request before the first GET. This record alone never
         // authorizes touching any file, even if its name matches.
-        job.commit(s).await.inspect_err(|_| s.hold_queue = true)?;
+        job.commit(s)
+            .await
+            .inspect_err(|_| s.hold_queue = Some(Hold::Journal))?;
         if !job.request.folder.is_dir() {
-            s.hold_queue = true;
+            s.hold_queue = Some(Hold::Destination);
             return Err("Destination unavailable. Reconnect the drive or check the folder.");
         }
     }
@@ -124,10 +127,13 @@ pub(super) async fn run(
             job.events.send_replace(s.clone());
         }
         let result = attempt(client, job, s, retained, &mut backoff).await;
+        backoff.release();
         // In-memory sessions have no recovery journal. Keep the manual
         // interruption behaviour for these sessions.
         if backoff.exhausted() && job.writer.is_some() {
-            s.hold_queue = true;
+            // Exhaustion is scoped to this remote. The scheduler can still
+            // advance unrelated destinations.
+            s.hold_queue = Some(Hold::Network);
             s.not_before = backoff.until;
             if s.progress.bytes == 0 {
                 if let Some(empty) = retained.take() {
@@ -200,10 +206,11 @@ async fn wait(job: &mut Job, s: &mut Snapshot, delay: Duration) -> Option<Stop> 
     let minimum = Duration::from_millis(s.not_before.saturating_sub(retry::now_ms()));
     let delay = delay.max(minimum);
     s.progress.rate = 0;
+    let lend = delay.as_millis().div_ceil(1000) >= u128::from(super::LEND_SECONDS);
     loop {
         let remaining = delay.saturating_sub(start.elapsed());
         if remaining.is_zero() {
-            return None;
+            break;
         }
         let blocked = start.elapsed() < minimum;
         s.status = Status::Waiting(remaining.as_millis().div_ceil(1000) as u64, blocked);
@@ -211,10 +218,19 @@ async fn wait(job: &mut Job, s: &mut Snapshot, delay: Duration) -> Option<Stop> 
         tokio::select! {
             biased;
             command=&mut job.stop=>return Some(command.unwrap_or(Stop::Cancel)),
-            _=job.wake.notified(),if !blocked=>return None,
+            _=job.wake.notified(),if !blocked=>break,
             _=tokio::time::sleep(remaining.min(Duration::from_secs(1)))=>{}
         }
     }
+    if lend && let Some(grant) = &job.grant {
+        s.status = Status::Waiting(0, true);
+        job.events.send_replace(s.clone());
+        tokio::select! {biased;
+        stop=&mut job.stop=>return Some(stop.unwrap_or(Stop::Cancel)),
+        _=grant.notified()=>{}
+        }
+    }
+    None
 }
 
 async fn finalize(
@@ -310,6 +326,12 @@ async fn attempt(
             Ok(parts) => parts,
             Err(reason) => return Ok(Status::Paused(reason)),
         };
+        if let Err(message) =
+            storage::check_space(&job.request.folder, Some(total.saturating_sub(offset)))
+        {
+            s.hold_queue = Some(Hold::Destination);
+            return Ok(Status::Paused(PauseReason::Retry(message)));
+        }
         // Change a strict paused receipt into a streaming receipt before
         // allowing any new writes. Even a crash before the next 8 MiB then
         // leaves a verifiable prefix with a permitted speculative tail.
@@ -341,9 +363,11 @@ async fn attempt(
             &job.request.url,
         );
         s.progress.total = response.content_length();
+        storage::check_space(&job.request.folder, s.progress.total)
+            .inspect_err(|_| s.hold_queue = Some(Hold::Destination))?;
         let mut created = Saved {
             file: Partial::create(&job.request.folder, &s.name)
-                .inspect_err(|_| s.hold_queue = true)?,
+                .inspect_err(|_| s.hold_queue = Some(Hold::Destination))?,
             resource: Resource::from_response(&response),
             offset: 0,
             sealed: false,
@@ -354,7 +378,7 @@ async fn attempt(
         if job.writer.is_some()
             && let Err(e) = job.checkpoint(s, &mut created, Status::Downloading).await
         {
-            s.hold_queue = true;
+            s.hold_queue = Some(Hold::Journal);
             created.file.discard()?;
             return Err(e);
         }
@@ -385,7 +409,7 @@ async fn attempt(
             && s.progress.bytes > entry.offset
             && s.progress.total != Some(s.progress.bytes)
             && (s.progress.bytes - entry.offset >= CHECKPOINT_BYTES
-                || synced.elapsed() >= CHECKPOINT_TIME)
+                || synced.elapsed() >= CHECKPOINT_TIME - Duration::from_millis((job.id % 8) * 60))
         {
             if let Err(e) = job.checkpoint(s, entry, Status::Downloading).await {
                 return Ok(Status::Unsaved(e));
@@ -416,7 +440,7 @@ async fn attempt(
                     s.progress.bytes=entry.offset;
                     return Ok(Status::Paused(PauseReason::Restart("Wrong response length. Restart is required.")))
                 }
-                entry.file.write(&bytes).inspect_err(|_|s.hold_queue=true)?;
+                entry.file.write(&bytes).inspect_err(|_|s.hold_queue=Some(Hold::Destination))?;
                 s.progress.bytes=next;
             }
         }
@@ -424,6 +448,7 @@ async fn attempt(
     // Release the response before syncing. A complete verified body wins a
     // simultaneous pause, so it cannot be stranded at the end of a file.
     drop(response);
+    backoff.release();
     let full = s.progress.total == Some(s.progress.bytes);
     match outcome {
         Ok(true) if !full => return pause(entry, s, entry.resource.pause_reason()),

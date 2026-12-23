@@ -57,7 +57,7 @@ fn wait(lib: &mut Library, check: impl Fn(&Library) -> bool) {
                 .iter()
                 .filter(|r| r.current.status.active())
                 .count()
-                <= 1
+                <= lib.limit()
         );
         check(lib)
     });
@@ -71,6 +71,7 @@ fn settle(lib: &mut Library) {
 fn open(root: &Path) -> Library {
     let (j, id) = Journal::start(root.join("history")).unwrap();
     let mut lib = Library::restore(j, id);
+    lib.set_limit(1);
     saved(&mut lib);
     lib
 }
@@ -655,3 +656,5 @@ fn scale_without_network() {
         close(lib, root);
     }
 }
+#[path = "parallel_tests.rs"]
+mod parallel;

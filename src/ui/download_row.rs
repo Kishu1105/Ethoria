@@ -18,13 +18,14 @@ use eframe::egui::{Align2, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, pos2,
 
 enum Command {
     Queue(u64, Action),
-    Pause,
-    RetryNow,
+    Pause(u64),
+    RetryNow(u64),
     Replace(u64),
     Resume(u64),
+    KeepPaused(u64),
     Restart(u64),
     Discard(u64),
-    Cancel,
+    Cancel(u64),
     Retry(u64),
     Again(u64),
     Remove(u64),
@@ -32,9 +33,18 @@ enum Command {
 }
 
 pub fn continue_download(state: &mut AppState, id: u64, restart: bool) {
-    if state.library.active() {
-        state.folder_error = Some("Pause or finish the active transfer first.");
-    } else if state.library.continue_download(id, restart) {
+    let started = if restart {
+        state.library.continue_download(id, true)
+    } else {
+        state.library.request_resume(id)
+    };
+    if !started {
+        state.folder_error = Some(if state.library.resume_pending(id) {
+            "Resume pending until a slot opens in the running queue."
+        } else {
+            "Check available slots, the retry timer and saved progress."
+        });
+    } else {
         state.mode = crate::models::DownloadMode::Normal;
         state.destination = state
             .library
@@ -105,6 +115,7 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
                     record,
                     colors,
                     &state.library.schedule,
+                    state.library.resume_pending(record.id),
                 ) {
                     command = Some(action);
                 }
@@ -148,21 +159,25 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
                 state.folder_error = Some("Queue busy or changed. Check its order and try again.");
             }
         }
-        Some(Command::RetryNow) => state.library.retry_now(),
+        Some(Command::RetryNow(id)) => state.library.retry_now_id(id),
         Some(Command::Replace(id)) => state.replacement = Some((id, String::new())),
-        Some(Command::Pause) => state.library.pause(),
+        Some(Command::Pause(id)) => state.library.pause_id(id),
+        Some(Command::KeepPaused(id)) => {
+            state.library.cancel_resume(id);
+            state.folder_error = None;
+        }
         Some(Command::Resume(id)) => continue_download(state, id, false),
-        Some(Command::Restart(_)) if state.library.active() => {
-            state.folder_error = Some("Pause or finish the active transfer first.")
+        Some(Command::Restart(id)) if !state.library.can_launch(id) => {
+            state.folder_error = Some("All available slots are in use. Try again when one opens.")
         }
         Some(Command::Restart(id)) => state.confirm = Some(Confirm::Restart(id)),
         Some(Command::Discard(_)) if state.library.cleaning() => {
             state.folder_error = Some("Finishing the previous cancellation. Please try again.")
         }
         Some(Command::Discard(id)) => state.library.discard(id, false),
-        Some(Command::Cancel) => state.library.cancel(),
-        Some(Command::Retry(_)) if state.library.active() => {
-            state.folder_error = Some("Finish the active transfer before retrying.")
+        Some(Command::Cancel(id)) => state.library.cancel_id(id),
+        Some(Command::Retry(id)) if !state.library.can_launch(id) => {
+            state.folder_error = Some("All available slots are in use. Try again when one opens.")
         }
         Some(Command::Retry(id)) => {
             state.library.retry(id);
@@ -204,6 +219,7 @@ fn row(
     record: &Record,
     colors: Palette,
     schedule: &Scheduler,
+    pending_resume: bool,
 ) -> Option<Command> {
     let current = &record.current;
     let stats = current.progress;
@@ -377,7 +393,7 @@ fn row(
                     | Status::Waiting(..)
             ) && components::action(ui, action, "Cancel", None, false, colors)
             {
-                command = Some(Command::Cancel)
+                command = Some(Command::Cancel(record.id))
             }
             let icon = Rect::from_center_size(pos2(right - 126., top + 41.), vec2(34., 34.));
             if matches!(status, Status::Waiting(_, false))
@@ -390,12 +406,12 @@ fn row(
                     colors,
                 )
             {
-                command = Some(Command::RetryNow)
+                command = Some(Command::RetryNow(record.id))
             }
             if (status == Status::Downloading || waiting)
                 && components::icon_button(ui, icon, "Pause download", Icon::Pause, colors)
             {
-                command = Some(Command::Pause)
+                command = Some(Command::Pause(record.id))
             }
             if let Status::Paused(reason) = status {
                 let replace = current
@@ -405,6 +421,7 @@ fn row(
                     && stats.bytes > 0;
                 let y = if replace { top + 6. } else { top + 24. };
                 if replace
+                    && !pending_resume
                     && components::action(
                         ui,
                         Rect::from_min_size(pos2(right - 214., top + 44.), vec2(176., 26.)),
@@ -427,6 +444,10 @@ fn row(
                     );
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_secs(1));
+                } else if pending_resume {
+                    if components::action(ui, resume, "Stay paused", None, false, colors) {
+                        command = Some(Command::KeepPaused(record.id))
+                    }
                 } else if matches!(reason, PauseReason::Restart(_)) {
                     if components::action(ui, resume, "Restart", None, false, colors) {
                         command = Some(Command::Restart(record.id))
@@ -458,6 +479,7 @@ fn row(
                     command = Some(Command::Discard(record.id))
                 }
                 let info = match reason {
+                    _ if pending_resume => "Resume pending · Waiting for a queue slot.",
                     PauseReason::Recovered => "Interrupted · Saved data verified. Ready to resume.",
                     PauseReason::Finish => "Verified · Finish saving without downloading again.",
                     PauseReason::Start => "Interrupted before any data arrived. Resume to retry.",
@@ -512,6 +534,7 @@ fn row(
                 Status::Resuming => "Requesting remaining bytes…".into(),
                 Status::Verifying => "Verifying downloaded data…".into(),
                 Status::Finalizing => "Finishing file…".into(),
+                Status::Waiting(0, _) => "Retry ready · Waiting for a free slot".into(),
                 Status::Waiting(n, _) => format!(
                     "Connection lost · Retrying in {n}s · {} saved",
                     size(stats.bytes)

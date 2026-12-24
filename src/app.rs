@@ -74,12 +74,14 @@ pub enum Exit {
 
 #[derive(Clone, Copy)]
 pub enum Confirm {
+    Cancel(u64, bool),
     Restart(u64),
     Remove(u64),
     Clear(bool),
 }
 
 pub struct AppState {
+    pub settings: bool,
     pub category: Category,
     pub theme: Theme,
     pub mode: DownloadMode,
@@ -101,6 +103,7 @@ pub struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         Self {
+            settings: false,
             category: Category::All,
             theme: Theme::Dark,
             mode: DownloadMode::default(),

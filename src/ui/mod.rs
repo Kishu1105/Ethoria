@@ -3,6 +3,7 @@ mod dashboard;
 mod dialog;
 mod download_row;
 mod icons;
+mod settings;
 mod sidebar;
 #[cfg(test)]
 mod tests;
@@ -43,6 +44,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState, waveform: &mut Waveform) {
         dialog::replacement(ui.ctx(), state, colors);
     } else if let Some(action) = state.confirm {
         dialog::confirm(ui.ctx(), state, colors, action);
+    } else if state.settings {
+        settings::show(ui.ctx(), state, colors);
     } else if state.draft.is_some() {
         dialog::show(ui.ctx(), state, colors, opening);
     }

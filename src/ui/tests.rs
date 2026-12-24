@@ -18,6 +18,8 @@ struct Dashboard {
     labels: Vec<String>,
     text_boxes: Vec<(String, Rect)>,
     minimum_size: bool,
+    size: Option<eframe::egui::Vec2>,
+    scale: Option<f32>,
 }
 
 impl Dashboard {
@@ -32,15 +34,20 @@ impl Dashboard {
         let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
-                if self.minimum_size {
+                self.size.unwrap_or(if self.minimum_size {
                     vec2(900., 600.)
                 } else {
                     vec2(1200., 750.)
-                },
+                }),
             )),
             events,
             ..Default::default()
         };
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = self.scale;
         if std::mem::take(&mut self.close_requested) {
             input
                 .viewports
@@ -103,8 +110,8 @@ fn sidebar_selects_distinct_library_and_file_type_filters() {
     for (y, expected) in [
         (185., Category::Active),
         (216., Category::Queued),
-        (452., Category::Zip),
-        (409., Category::Archives),
+        (432., Category::Zip),
+        (394., Category::Archives),
         (142., Category::All),
     ] {
         app.click(pos2(90., y));
@@ -115,10 +122,13 @@ fn sidebar_selects_distinct_library_and_file_type_filters() {
 #[test]
 fn search_accepts_text_immediately_and_clears_on_close() {
     let mut app = Dashboard::new();
-    app.click(pos2(978., 49.));
+    app.click(pos2(939., 49.));
     app.frame(vec![Event::Text("report".into())]);
     assert_eq!(app.state.search.as_deref(), Some("report"));
-    app.click(pos2(978., 49.));
+    app.click(pos2(939., 49.));
+    assert_eq!(app.state.search.as_deref(), Some(""));
+    app.frame(vec![]);
+    app.click(pos2(939., 49.));
     assert!(app.state.search.is_none());
 }
 
@@ -189,10 +199,12 @@ fn live_progress_and_both_close_choices_during_a_stalled_download() {
         app.frame(vec![]);
     }
     assert!(app.labels.iter().any(|s| s == "50.0%"));
-    assert!(app.labels.iter().any(|s| s.contains("10.0 KB / 20.0 KB")
-        && s.contains("KB/s")
-        && s.contains("ETA")
-        && !s.contains("unknown")));
+    assert!(app.labels.iter().any(|s| s.contains("10.0 KB / 20.0 KB")));
+    assert!(
+        app.labels
+            .iter()
+            .any(|s| s.contains("KB/s") && s.contains("ETA") && !s.contains("unknown"))
+    );
     for x in [510., 710.] {
         app.close_requested = true;
         app.frame(vec![]);
@@ -265,7 +277,7 @@ fn paused_row_counts_idle_filter_remove_warning_and_shutdown() {
         thread::sleep(Duration::from_millis(15));
         app.frame(vec![]);
     }
-    app.click(pos2(1036., 397.));
+    app.click(pos2(1066., 348.));
     while app.state.library.active() {
         assert!(Instant::now() < deadline);
         app.frame(vec![]);
@@ -282,13 +294,11 @@ fn paused_row_counts_idle_filter_remove_warning_and_shutdown() {
         app.frame(vec![]);
     }
     assert_eq!(app.frame(vec![]), Duration::MAX);
-    assert!(
-        app.labels
-            .iter()
-            .any(|s| s.contains("Paused") && s.contains("0 B/s"))
-    );
+    assert!(app.labels.iter().any(|s| s.contains("Paused")));
     assert!(app.labels.iter().any(|s| s == "50.0%"));
-    app.click(pos2(1146., 397.));
+    app.click(pos2(1138., 348.));
+    app.frame(vec![]);
+    app.click_text("Remove from history");
     assert!(matches!(app.state.confirm, Some(Confirm::Remove(_))));
     assert!(app.labels.iter().any(|s| s.contains("discards")));
     app.state.confirm = None;
@@ -381,7 +391,7 @@ fn retry_wait_and_review_saved_at_minimum_and_default_size() {
             .any(|s| s == "Retry now" || s.contains("ETA"))
     );
     assert_eq!(app.state.library.rate(), 0);
-    app.click(pos2(1036., 397.));
+    app.click(pos2(1066., 348.));
     while app.state.library.active() || app.state.library.saving() {
         step(&mut app)
     }
@@ -392,15 +402,15 @@ fn retry_wait_and_review_saved_at_minimum_and_default_size() {
     app.frame(vec![]);
     app.click(pos2(60., 560.));
     assert_eq!(app.state.theme, Theme::Light);
-    app.click(pos2(424., 236.));
+    app.click_text("Prism");
     assert_eq!(app.state.mode, DownloadMode::Prism);
     assert!(app.labels.iter().any(|s| s.starts_with("Wait ")));
-    app.click(pos2(503., 49.));
+    app.click_text("Review saved (1)");
     assert_eq!(app.state.category, Category::Paused);
     app.minimum_size = false;
     app.frame(vec![]);
     app.click(pos2(150., 710.));
-    app.click(pos2(316., 259.));
+    app.click_text("Normal");
     assert_eq!(app.state.theme, Theme::Dark);
     assert_eq!(app.state.mode, DownloadMode::Normal);
     assert!(!app.state.library.active());
@@ -441,7 +451,7 @@ fn queue_batch_menu_search_and_minimum_window_status() {
     assert_eq!(app.state.category, Category::Queued);
     assert_eq!(app.state.library.schedule.len(), 3);
     assert_eq!(app.state.library.schedule.processing, Processing::Ready);
-    assert!(app.labels.iter().any(|s| s == "Start Queue"));
+    assert!(app.labels.iter().any(|s| s == "Queue ready"));
     assert!(app.labels.iter().any(|s| s.contains("1 of 3")));
     assert!(
         !app.labels
@@ -458,7 +468,7 @@ fn queue_batch_menu_search_and_minimum_window_status() {
             .iter()
             .any(|(s, r)| s == "Documents" && r.bottom() < 540.)
     );
-    app.click_text("Actions  ···");
+    app.click(pos2(838., 326.));
     app.frame(vec![]);
     app.click_text("Move to Bottom");
     app.frame(vec![]);
@@ -467,7 +477,7 @@ fn queue_batch_menu_search_and_minimum_window_status() {
     app.frame(vec![]);
     assert!(app.labels.iter().any(|s| s.contains("3 of 3")));
     assert!(!app.labels.iter().any(|s| s.contains("SECOND.7z")));
-    app.click_text("Actions  ···");
+    app.click(pos2(838., 326.));
     app.frame(vec![]);
     app.click_text("Move Up");
     assert_eq!(app.state.library.schedule.position(1), Some(2));
@@ -479,7 +489,7 @@ fn queue_batch_menu_search_and_minimum_window_status() {
     app.frame(vec![]);
     app.click_text("Dark");
     assert_eq!(app.state.theme, eframe::egui::Theme::Dark);
-    app.click_text("Actions  ···");
+    app.click(pos2(1138., 340.));
     app.frame(vec![]);
     app.click_text("Remove from Queue");
     assert_eq!(app.state.library.schedule.len(), 2);
@@ -570,10 +580,14 @@ fn enqueue_during_transfer_and_pause_and_exit_preserves_waiting_row() {
     assert_eq!(app.state.category, Category::Queued);
     assert!(app.state.library.active());
     assert_eq!(app.state.library.schedule.len(), 1);
-    assert!(app.labels.iter().any(|s| s == "Pause All"));
+    assert!(app.labels.iter().any(|s| s == "Queue running"));
+    app.click_text("Queue running");
+    app.frame(vec![]);
     app.click_text("Pause Queue");
     assert!(app.state.library.active());
     assert!(!app.state.library.schedule.running());
+    app.click_text("Queue paused");
+    app.frame(vec![]);
     app.click_text("Resume Queue");
     assert!(app.state.library.schedule.running());
     app.close_requested = true;
@@ -659,28 +673,279 @@ fn simultaneous_controls_fit_minimum_and_default_windows() {
         app.click_text("−");
         assert_eq!(app.state.library.limit(), 3);
         let mut right = 0.;
-        for label in [
-            "−",
-            "+",
-            "Active 0/3",
-            "Pause All",
-            "Resume All",
-            "Pause Queue",
-        ] {
+        let caption = if small {
+            "Concurrent"
+        } else {
+            "Concurrent downloads"
+        };
+        for label in [caption, "−", "+", "Queue running"] {
             let rect = app
                 .text_boxes
                 .iter()
-                .find(|(text, _)| {
-                    text == label || (label == "Active 0/3" && text.starts_with(label))
-                })
+                .find(|(s, _)| s == label)
                 .unwrap_or_else(|| panic!("missing {label}"))
                 .1;
             assert!(rect.left() > right && rect.right() <= if small { 900. } else { 1200. });
             right = rect.right();
         }
-        app.click_text("Pause All");
+        assert!(app.labels.iter().any(|s| s == "0/3"));
+        let x = if small { 868. } else { 1168. };
+        let y = if small { 268. } else { 282. };
+        app.click(pos2(x - 212., y));
+        assert!(app.state.library.schedule.running());
+        app.click_text("Queue running");
+        app.frame(vec![]);
+        app.click_text("Pause Queue");
         assert!(!app.state.library.schedule.running());
-        app.click_text("Resume All");
+        app.click(pos2(x - 172., y));
+        assert!(!app.state.library.schedule.running());
+        app.click_text("Queue paused");
+        app.frame(vec![]);
+        app.click_text("Resume Queue");
         assert!(app.state.library.schedule.running());
     }
+}
+#[test]
+fn status_bar_and_controls_at_desktop_sizes_and_dpi() {
+    let mut app = Dashboard::new();
+    for scale in [1., 1.25, 1.5] {
+        app.scale = Some(scale);
+        for (w, h) in [
+            (900., 600.),
+            (1000., 650.),
+            (1200., 750.),
+            (1366., 768.),
+            (1600., 900.),
+            (1920., 1080.),
+            (1200., 750.),
+        ] {
+            app.size = Some(vec2(w, h));
+            app.frame(vec![]);
+            app.frame(vec![]);
+            assert_eq!(app.ctx.pixels_per_point(), scale);
+            for label in [
+                "New Download",
+                "Settings",
+                if w >= 1000. {
+                    "Concurrent downloads"
+                } else {
+                    "Concurrent"
+                },
+                "Queue running",
+                "Documents",
+                "Total",
+                "0/3",
+                "Dark",
+            ] {
+                let rect = app
+                    .text_boxes
+                    .iter()
+                    .find(|(s, _)| s == label)
+                    .unwrap_or_else(|| panic!("missing {label}"))
+                    .1;
+                assert!(
+                    rect.left() >= 0. && rect.right() <= w && rect.top() > 0. && rect.bottom() <= h,
+                    "{label} {rect:?}"
+                );
+                if label == "Total" {
+                    assert!(rect.top() > h - theme::STATUS)
+                }
+            }
+        }
+    }
+}
+#[test]
+fn settings_edit_live_preferences_and_close() {
+    let mut app = Dashboard::new();
+    app.click_text("Settings");
+    app.frame(vec![]);
+    assert!(app.state.settings);
+    app.click(pos2(802., 331.));
+    assert_eq!(app.state.library.limit(), 4);
+    app.click(pos2(767., 374.));
+    assert_eq!(app.state.mode, crate::models::DownloadMode::Prism);
+    app.click(pos2(659., 473.));
+    assert_eq!(app.state.theme, eframe::egui::Theme::Light);
+    app.click_text("Done");
+    assert!(!app.state.settings);
+}
+#[test]
+fn empty_history_menu_cannot_clear() {
+    let mut app = Dashboard::new();
+    app.click(pos2(982., 44.));
+    app.frame(vec![]);
+    app.click_text("Clear inactive history");
+    assert!(app.state.confirm.is_none());
+}
+#[test]
+fn secondary_click_targets_second_long_filename_after_reorder() {
+    use crate::{download::Request, queue::Action};
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Dashboard::new();
+    app.state
+        .library
+        .enqueue(
+            (1..=3)
+                .map(|i| Request {
+                    url: format!("http://127.0.0.1:1/{i}.zip").parse().unwrap(),
+                    edited: Some(format!("{i}-{}.zip", "long-name".repeat(18))),
+                    folder: dir.path().into(),
+                })
+                .collect(),
+            false,
+        )
+        .unwrap();
+    app.frame(vec![]);
+    app.frame(vec![]);
+    let pos = pos2(350., 400.);
+    for pressed in [true, false] {
+        app.frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    app.frame(vec![]);
+    assert!(app.state.library.queue_action(3, Action::Top));
+    app.frame(vec![]);
+    app.click_text("Move to Top");
+    assert_eq!(app.state.library.schedule.position(2), Some(1));
+}
+
+impl Dashboard {
+    fn expect_tip(&mut self, pos: Pos2, tip: &str) {
+        let before = self.labels.iter().filter(|s| *s == tip).count();
+        self.frame(vec![Event::PointerMoved(pos)]);
+        // Advance egui time past its hover delay without sleeping.
+        for _ in 0..60 {
+            self.frame(vec![]);
+        }
+        assert!(
+            self.labels.iter().filter(|s| *s == tip).count() > before,
+            "Missing tooltip {tip} at {pos:?} in {:?}",
+            self.labels
+        );
+    }
+}
+
+#[test]
+fn concurrent_limits_explain_both_disabled_buttons() {
+    let mut app = Dashboard::new();
+    for (n, label, tip) in [
+        (1, "−", "Minimum of 1 concurrent download"),
+        (8, "+", "Maximum of 8 concurrent downloads"),
+    ] {
+        app.state.library.set_limit(n);
+        app.frame(vec![]);
+        let target = app
+            .text_boxes
+            .iter()
+            .find(|(s, _)| s == label)
+            .unwrap()
+            .1
+            .center();
+        app.expect_tip(target, tip);
+        app.click(target);
+        assert_eq!(app.state.library.limit(), n);
+    }
+}
+
+#[test]
+fn long_destination_is_available_in_all_four_tooltips() {
+    let mut app = Dashboard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir
+        .path()
+        .join("Synthetic downloads and documents")
+        .join("Test installation packages")
+        .join("Very long destination directory for archived downloads and training material");
+    let full = path.display().to_string();
+    app.state.destination = Some(path);
+    app.minimum_size = true;
+    app.frame(vec![]);
+    app.expect_tip(pos2(824., 578.), &full);
+    app.click_text("Settings");
+    app.frame(vec![]);
+    app.expect_tip(pos2(325., 211.), &full);
+    app.click_text("Done");
+    app.frame(vec![]);
+    app.click(pos2(785., 44.));
+    app.frame(vec![]);
+    app.expect_tip(pos2(300., 331.), &full);
+    app.click_text("Multiple URLs");
+    app.frame(vec![]);
+    app.expect_tip(pos2(300., 331.), &full);
+}
+
+#[test]
+fn final_row_scrolls_above_footer_and_menu_targets_that_file() {
+    use crate::download::Request;
+    use eframe::egui::{MouseWheelSource, MouseWheelUnit, TouchPhase};
+    let mut app = Dashboard::new();
+    let dir = tempfile::tempdir().unwrap();
+    app.minimum_size = true;
+    app.state
+        .library
+        .enqueue(
+            (1..=12)
+                .map(|i| Request {
+                    url: format!("http://127.0.0.1:1/{i}.zip").parse().unwrap(),
+                    edited: None,
+                    folder: dir.path().into(),
+                })
+                .collect(),
+            false,
+        )
+        .unwrap();
+    app.frame(vec![]);
+    app.frame(vec![]);
+    assert!(!app.labels.iter().any(|s| s == "12.zip"));
+    app.frame(vec![
+        Event::PointerMoved(pos2(532., 390.)),
+        Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0., -1100.),
+            modifiers: Modifiers::NONE,
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Unknown,
+        },
+    ]);
+    for _ in 0..60 {
+        app.frame(vec![]);
+    }
+    let find = |name: &str| {
+        app.text_boxes
+            .iter()
+            .find(|(s, _)| s.contains(name))
+            .unwrap()
+            .1
+    };
+    let last = find("12 of 12");
+    let footer = 600. - theme::STATUS;
+    assert!(last.bottom() <= footer && last.top() >= footer - theme::SHORT_ROW);
+    assert!(find("12.zip").bottom() < last.top() && find("Total").top() >= footer);
+    app.click(pos2(838., footer - theme::SHORT_ROW / 2.));
+    app.frame(vec![]);
+    for label in ["Move to Top", "Remove from Queue"] {
+        let rect = app.text_boxes.iter().find(|(s, _)| s == label).unwrap().1;
+        assert!(rect.top() > 0. && rect.bottom() <= 600.);
+    }
+    app.click_text("Move to Top");
+    assert_eq!(app.state.library.schedule.position(12), Some(1));
+    assert!(!app.state.library.active());
+}
+
+#[test]
+fn queue_tooltip_distinguishes_pause_from_pause_all() {
+    let mut app = Dashboard::new();
+    let toggle = pos2(1094., 282.);
+    app.expect_tip(toggle, "Pause the queue without stopping active downloads");
+    app.click(toggle);
+    app.frame(vec![]);
+    app.click_text("Pause Queue");
+    app.expect_tip(toggle, "Resume the queue to download waiting files");
 }

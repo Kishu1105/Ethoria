@@ -192,9 +192,92 @@ pub fn clipped(
     if !tip.is_empty() {
         ui.interact(
             rect,
-            ui.scope_id().with(("tip", rect.top().to_bits())),
+            ui.scope_id()
+                .with(("tip", rect.top().to_bits(), rect.left().to_bits())),
             Sense::hover(),
         )
         .on_hover_text(tip);
     }
+}
+/// Keep unavailable controls discoverable without registering a click target.
+fn tool_response(ui: &Ui, rect: Rect, label: &str, enabled: bool, c: Palette) -> Response {
+    if enabled {
+        button(ui, rect, label, c)
+    } else {
+        let r = ui.interact(rect, ui.scope_id().with(label), Sense::hover());
+        r.widget_info(|| WidgetInfo::labeled(Role::Button, false, label));
+        r
+    }
+}
+
+pub fn tool(ui: &Ui, rect: Rect, label: &str, icon: Icon, enabled: bool, c: Palette) -> Response {
+    let r = tool_response(ui, rect, label, enabled, c);
+    if enabled && (r.hovered() || r.has_focus()) {
+        ui.painter().rect_filled(rect, theme::COMPACT, c.hover);
+    }
+    icon.paint(
+        ui.painter(),
+        rect.center(),
+        if enabled {
+            c.text
+        } else {
+            c.base.lerp_to_gamma(c.text, 0.48)
+        },
+    );
+    r.on_hover_text(label)
+}
+pub fn item(ui: &mut Ui, label: &str, enabled: bool) -> bool {
+    let clicked = ui
+        .add_enabled(
+            enabled,
+            eframe::egui::Button::new(eframe::egui::RichText::new(label).font(theme::SMALL))
+                .min_size(vec2(186., 30.))
+                .frame(false),
+        )
+        .clicked();
+    if clicked {
+        ui.close()
+    }
+    clicked
+}
+pub fn limit(ui: &Ui, area: Rect, lib: &mut crate::download::Library, c: Palette) {
+    let n = lib.limit();
+    ui.painter().rect_filled(area, theme::COMPACT, c.hover);
+    let side = theme::TOOL;
+    for (offset, label, value) in [(0., "−", n - 1), (area.width() - side, "+", n + 1)] {
+        let r = Rect::from_min_size(area.min + vec2(offset, 0.), vec2(side, side));
+        let enabled = (1..=8).contains(&value);
+        let action = if value < n {
+            "Decrease concurrent downloads"
+        } else {
+            "Increase concurrent downloads"
+        };
+        let tip = match value {
+            0 => "Minimum of 1 concurrent download",
+            9 => "Maximum of 8 concurrent downloads",
+            _ => action,
+        };
+        let response = tool_response(ui, r, action, enabled, c).on_hover_text(tip);
+        if enabled && response.hovered() {
+            ui.painter().rect_filled(r, theme::COMPACT, c.selected);
+        }
+        if enabled && response.clicked() {
+            lib.set_limit(value);
+            ui.ctx().request_repaint()
+        }
+        ui.painter().text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            label,
+            theme::BODY,
+            if enabled { c.text } else { c.muted },
+        );
+    }
+    ui.painter().text(
+        area.center(),
+        Align2::CENTER_CENTER,
+        lib.limit(),
+        theme::strong(14.),
+        c.text,
+    );
 }

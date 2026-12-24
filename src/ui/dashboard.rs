@@ -15,26 +15,26 @@ const NEW_WIDTH: f32 = 158.;
 
 pub fn show(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette, wave: &mut Waveform) {
     let inset = bounds.shrink2(vec2(GUTTER, 0.));
-    let top = Rect::from_min_size(inset.min + vec2(0., 29.), vec2(inset.width(), CONTROL));
+    let top = Rect::from_min_size(inset.min + vec2(0., 24.), vec2(inset.width(), CONTROL));
     header(ui, top, state, colors);
 
-    let speed_height = (bounds.height() * 0.28).clamp(184., 206.);
+    let speed_height = (bounds.height() * 0.228).clamp(156., theme::PANEL);
     let speed_panel = Rect::from_min_size(
-        top.left_bottom() + vec2(0., 26.),
+        top.left_bottom() + vec2(0., 20.),
         vec2(top.width(), speed_height),
     );
     speed(ui, speed_panel, &mut state.mode, wave, state.library.rate());
-    let footer = Rect::from_min_max(bounds.left_bottom() - vec2(0., 49.), bounds.max);
+    let footer = Rect::from_min_max(bounds.left_bottom() - vec2(0., theme::STATUS), bounds.max);
     status(ui, footer, state, colors);
 
     let mut list = Rect::from_min_max(speed_panel.left_bottom(), pos2(inset.right(), footer.top()));
     queue_bar(ui, list, state, colors);
-    list.min.y += 45.;
+    list.min.y += theme::TOOLBAR;
     if !state.library.records().is_empty()
         || state.category != Category::All
         || state.search.as_ref().is_some_and(|s| !s.is_empty())
     {
-        download_row::list(ui, list.shrink2(vec2(0., 10.)), state, colors);
+        download_row::list(ui, list, state, colors);
         return;
     }
     let center = list.center();
@@ -54,90 +54,126 @@ pub fn show(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette, wa
     });
 }
 
-fn queue_bar(ui: &Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
-    use crate::queue::Processing;
+fn queue_bar(ui: &Ui, bounds: Rect, state: &mut AppState, c: Palette) {
+    use crate::{
+        download::{PauseReason, Status},
+        queue::Processing,
+    };
     let lib = &mut state.library;
-    let mode = lib.schedule.processing;
-    let action = match mode {
-        Processing::Running => "Pause Queue",
-        Processing::Ready => "Start Queue",
-        Processing::Paused => "Resume Queue",
-    };
-    let toggle = Rect::from_min_size(bounds.right_top() + vec2(-128., 9.), vec2(128., 32.));
-    let button = |x: f32, width: f32| {
-        Rect::from_min_size(pos2(bounds.left() + x, toggle.top()), vec2(width, 32.))
-    };
-    let limit = lib.limit();
-    let wide = bounds.width() > 745.;
-    let (caption, x) = if wide {
-        ("Simultaneous downloads", 172.)
+    let y = bounds.top() + theme::TOOLBAR / 2.;
+    let p = ui.painter();
+    // Keep the middle of the toolbar clear in narrow windows.
+    let caption = if bounds.width() >= 720. {
+        "Concurrent downloads"
     } else {
-        ("Simultaneous", 98.)
+        "Concurrent"
     };
-    ui.painter().text(
-        button(0., x).left_center(),
+    let label = p.text(
+        pos2(bounds.left(), y),
         Align2::LEFT_CENTER,
         caption,
         theme::SMALL,
-        colors.secondary,
+        c.secondary,
     );
-    if components::action(ui, button(x, 29.), "−", None, false, colors) {
-        lib.set_limit(limit - 1)
-    }
-    if components::action(ui, button(x + 59., 29.), "+", None, false, colors) {
-        lib.set_limit(limit + 1)
-    }
-    ui.painter().text(
-        button(x + 29., 30.).center(),
-        Align2::CENTER_CENTER,
-        lib.limit(),
-        theme::SMALL,
-        colors.text,
-    );
-    let active = format!("Active {}/{}", lib.slots(), lib.limit());
-    let info = if wide {
-        format!("{active}   ·   {} queued", lib.schedule.len())
-    } else {
-        active
-    };
-    let left = toggle.left() - 207.;
-    components::clipped(
+    components::limit(
         ui,
-        Rect::from_min_max(button(x + 102., 0.).min, pos2(left - 4., toggle.bottom())),
-        &info,
-        theme::SMALL,
-        colors.secondary,
-        &info,
+        Rect::from_min_size(
+            pos2(label.right() + theme::INSET, y - theme::TOOL / 2.),
+            vec2(100., theme::TOOL),
+        ),
+        lib,
+        c,
     );
-    let group = Rect::from_min_size(pos2(left, toggle.top()), vec2(94., 32.));
-    if components::action(ui, group, "Pause All", None, false, colors) {
+    let right = bounds.right();
+    let cell = |x| Rect::from_center_size(pos2(right - x, y), vec2(theme::TOOL, theme::TOOL));
+    let queue = Rect::from_center_size(pos2(right - 74., y), vec2(148., theme::TOOL));
+    let mode = lib.schedule.processing;
+    let (caption, action) = match mode {
+        Processing::Ready => ("Queue ready", "Start Queue"),
+        Processing::Paused => ("Queue paused", "Resume Queue"),
+        Processing::Running => ("Queue running", "Pause Queue"),
+    };
+    let toggle = components::button(ui, queue, "Queue controls", c).on_hover_text(match mode {
+        Processing::Ready => "Start the queue to download waiting files",
+        Processing::Paused => "Resume the queue to download waiting files",
+        Processing::Running => "Pause the queue without stopping active downloads",
+    });
+    p.rect_filled(
+        queue,
+        theme::COMPACT,
+        if toggle.hovered() {
+            c.selected
+        } else {
+            c.hover
+        },
+    );
+    p.text(
+        queue.left_center() + vec2(12., 0.),
+        Align2::LEFT_CENTER,
+        caption,
+        theme::strong(13.),
+        c.text,
+    );
+    Icon::Down.paint(p, queue.right_center() - vec2(16., 0.), c.secondary);
+    eframe::egui::Popup::menu(&toggle).show(|ui| {
+        if components::item(ui, action, true) {
+            if mode == Processing::Running {
+                lib.pause_queue()
+            } else if !lib.run_queue() {
+                state.folder_error = Some("Saving history. Try again shortly.")
+            }
+            ui.ctx().request_repaint()
+        }
+    });
+    let pause = lib.active()
+        || (lib.schedule.running() && lib.schedule.len() > 0)
+        || lib
+            .records()
+            .iter()
+            .any(|r| matches!(r.current.status, Status::Paused(_)) && lib.resume_pending(r.id));
+    let resume = (!lib.schedule.running() && lib.schedule.len() > 0)
+        || lib.records().iter().any(|r| {
+            matches!(
+                r.current.status,
+                Status::Paused(PauseReason::Ready | PauseReason::Start | PauseReason::Retry(_))
+            ) && r.current.server_wait() == 0
+        });
+    if components::tool(
+        ui,
+        cell(212.),
+        "Pause all eligible downloads and the queue",
+        Icon::Pause,
+        pause,
+        c,
+    )
+    .clicked()
+        && pause
+    {
         let n = lib.pause_all();
-        state.folder_error = (n > 0).then_some(
- "Some files cannot safely pause yet. Keep downloading or cancel those files individually.",
- );
+        state.folder_error =
+            (n > 0).then_some("Some transfers cannot safely pause yet and will continue.");
         ui.ctx().request_repaint()
     }
-    if components::action(
+    if components::tool(
         ui,
-        group.translate(vec2(100., 0.)),
-        "Resume All",
-        None,
-        false,
-        colors,
-    ) {
+        cell(172.),
+        "Resume eligible downloads and run the queue",
+        Icon::Play,
+        resume,
+        c,
+    )
+    .clicked()
+        && resume
+    {
         lib.resume_all();
         ui.ctx().request_repaint()
     }
-    if components::action(ui, toggle, action, None, false, colors) {
-        if mode == Processing::Running {
-            state.library.pause_queue();
-        } else if !state.library.run_queue() {
-            state.folder_error = Some("Saving history. Try again shortly.");
-        }
-        ui.ctx().request_repaint();
-    }
+    p.hline(
+        bounds.x_range(),
+        bounds.top() + theme::TOOLBAR,
+        Stroke::new(theme::HAIR, c.line),
+    );
 }
-
 fn header(ui: &mut Ui, rect: Rect, state: &mut AppState, colors: Palette) {
     let title = match state.category {
         Category::All => "Downloads",
@@ -154,20 +190,39 @@ fn header(ui: &mut Ui, rect: Rect, state: &mut AppState, colors: Palette) {
         rect.right_top() - vec2(NEW_WIDTH, 0.),
         vec2(NEW_WIDTH, CONTROL),
     );
-    let search = Rect::from_min_size(
-        create.min - vec2(CONTROL + GAP * 1.5, 0.),
-        vec2(CONTROL, CONTROL),
-    );
-    if state.search.is_none() && state.library.journal.is_some() && state.counts().total > 0 {
+    let more = Rect::from_min_size(create.min - vec2(CONTROL + GAP, 0.), vec2(CONTROL, CONTROL));
+    let search = more.translate(vec2(-CONTROL - GAP, 0.));
+    let menu = components::tool(ui, more, "History options", Icon::More, true, colors);
+    eframe::egui::Popup::menu(&menu).show(|ui| {
+        let counts = state.counts();
+        let saved = state.library.journal.is_some() && !state.library.saving();
+        for (label, all, enabled) in [
+            ("Clear completed history", false, counts.completed > 0),
+            (
+                "Clear inactive history",
+                true,
+                counts.completed > 0
+                    || state.library.records().iter().any(|r| {
+                        matches!(
+                            r.current.status,
+                            crate::download::Status::Cancelled | crate::download::Status::Failed(_)
+                        )
+                    }),
+            ),
+        ] {
+            if components::item(ui, label, saved && enabled) {
+                state.confirm = Some(crate::app::Confirm::Clear(all))
+            }
+        }
+    });
+    if state.search.is_none() && state.category == Category::All && state.library.journal.is_some()
+    {
         let recovery = state.library.recoveries();
-        if recovery > 0 && state.category == Category::All {
+        if recovery > 0 {
             let review =
-                Rect::from_center_size(search.center() - vec2(175., 0.), vec2(131., CONTROL));
-            if components::button(ui, review, "Review recoveries", colors)
-                .on_hover_text("Review interrupted downloads in Paused")
-                .clicked()
-            {
-                state.category = Category::Paused;
+                Rect::from_center_size(search.left_center() - vec2(76., 0.), vec2(138., CONTROL));
+            if components::button(ui, review, "Review recoveries", colors).clicked() {
+                state.category = Category::Paused
             }
             ui.painter().text(
                 review.center(),
@@ -177,23 +232,11 @@ fn header(ui: &mut Ui, rect: Rect, state: &mut AppState, colors: Palette) {
                 colors.text,
             );
         }
-        let clear = Rect::from_center_size(search.center() - vec2(66., 0.), vec2(74., CONTROL));
-        if components::button(ui, clear, "Clear history", colors)
-            .on_hover_text("Manage saved history")
-            .clicked()
-        {
-            state.confirm = Some(crate::app::Confirm::Clear(false))
-        }
-        ui.painter().text(
-            clear.center(),
-            Align2::CENTER_CENTER,
-            "Clear…",
-            theme::SMALL,
-            colors.secondary,
-        );
     }
     let search_id = Id::unique("search-input");
-    let shortcuts = state.confirm.is_none()
+    let shortcuts = !state.settings
+        && !eframe::egui::Popup::is_any_open(ui.ctx())
+        && state.confirm.is_none()
         && state.replacement.is_none()
         && state.draft.is_none()
         && matches!(state.exit, crate::app::Exit::Open);
@@ -223,7 +266,15 @@ fn header(ui: &mut Ui, rect: Rect, state: &mut AppState, colors: Palette) {
         if focus_search {
             ui.memory_mut(|m| m.request_focus(search_id));
         }
-        if components::icon_button(ui, search, "Close search", Icon::Close, colors) || escape {
+        if !query.is_empty()
+            && components::icon_button(ui, search, "Clear search", Icon::Close, colors)
+        {
+            query.clear();
+            ui.memory_mut(|m| m.request_focus(search_id));
+        } else if escape
+            || (query.is_empty()
+                && components::icon_button(ui, search, "Close search", Icon::Close, colors))
+        {
             state.search = None;
         }
     }
@@ -243,8 +294,8 @@ fn speed(ui: &Ui, bounds: Rect, mode: &mut DownloadMode, wave: &mut Waveform, ra
         StrokeKind::Inside,
     );
 
-    let left = bounds.left() + 26.;
-    let label = pos2(left + 8., bounds.top() + 30.);
+    let left = bounds.left() + 24.;
+    let label = pos2(left + 8., bounds.top() + 24.);
     Icon::Download.paint(p, label, colors.secondary);
     p.text(
         label + vec2(17., 0.),
@@ -260,24 +311,24 @@ fn speed(ui: &Ui, bounds: Rect, mode: &mut DownloadMode, wave: &mut Waveform, ra
         progress::scaled(rate)
     };
     let mut font = theme::SPEED;
-    if number >= 100. {
-        font.size = 48.;
+    if number >= 1000. {
+        font.size = if number >= 1e7 { 20. } else { 30. };
     }
     let value = p.text(
-        pos2(left - 2., bounds.center().y - 13.),
+        pos2(left - 2., bounds.center().y - 12.),
         Align2::LEFT_CENTER,
         format!("{number:.1}"),
         font,
         colors.text,
     );
     p.text(
-        value.right_center() + vec2(10., 13.),
+        value.right_center() + vec2(10., 8.),
         Align2::LEFT_CENTER,
         format!("{unit}/s"),
         theme::UNIT,
         colors.secondary,
     );
-    let selector = Rect::from_min_size(pos2(left, bounds.bottom() - 60.), vec2(211., 37.));
+    let selector = Rect::from_min_size(pos2(left, bounds.bottom() - 56.), vec2(212., 34.));
     components::modes(ui, selector, mode, colors);
 
     let start = (selector.right() + 22.).max(bounds.left() + bounds.width() * 0.32);
@@ -303,17 +354,13 @@ fn status(ui: &Ui, rect: Rect, state: &mut AppState, colors: Palette) {
     );
     let mut cursor = rect.left_center() + vec2(GUTTER, 0.);
     for (label, count) in [
-        ("Active", counts.active),
         (
-            if state.library.schedule.running() {
-                "Queued"
-            } else {
-                "On hold"
-            },
-            state.library.schedule.len(),
+            "Active",
+            format!("{}/{}", state.library.slots(), state.library.limit()),
         ),
-        ("Paused", counts.paused),
-        ("Total", counts.total),
+        ("Queued", state.library.schedule.len().to_string()),
+        ("Paused", counts.paused.to_string()),
+        ("Total", counts.total.to_string()),
     ] {
         if label != "Active" {
             let h = vec2(0., 7.);
@@ -324,7 +371,7 @@ fn status(ui: &Ui, rect: Rect, state: &mut AppState, colors: Palette) {
             cursor,
             Align2::LEFT_CENTER,
             label,
-            theme::SMALL,
+            theme::FOOT,
             colors.muted,
         );
         let value = p.text(
@@ -341,6 +388,11 @@ fn status(ui: &Ui, rect: Rect, state: &mut AppState, colors: Palette) {
         pos2(cursor.x + 15., rect.top() + 6.),
         rect.right_bottom() - vec2(GUTTER, 6.),
     );
+    if state.library.slots() > state.library.limit() && state.folder_error.is_none() {
+        let info = "Over limit · Current transfers will finish normally.";
+        components::clipped(ui, area, info, theme::FOOT, colors.secondary, info);
+        return;
+    }
     if let Some(message) = state.folder_error {
         let close = Rect::from_center_size(area.right_center() - vec2(12., 0.), vec2(24., 26.));
         components::clipped(
@@ -351,7 +403,7 @@ fn status(ui: &Ui, rect: Rect, state: &mut AppState, colors: Palette) {
             colors.text,
             message,
         );
-        if components::icon_button(ui, close, "Dismiss", Icon::Close, colors) {
+        if components::icon_button(ui, close, "Dismiss message", Icon::Close, colors) {
             state.folder_error = None;
         }
         return;
@@ -363,7 +415,7 @@ fn status(ui: &Ui, rect: Rect, state: &mut AppState, colors: Palette) {
         .unwrap_or("Downloads");
     let full = folder.map(|d| d.display().to_string()).unwrap_or_default();
     let width = p
-        .layout_no_wrap(name.into(), theme::SMALL, colors.secondary)
+        .layout_no_wrap(name.into(), theme::FOOT, colors.secondary)
         .size()
         .x
         .min(area.width() - 28.);
@@ -374,7 +426,7 @@ fn status(ui: &Ui, rect: Rect, state: &mut AppState, colors: Palette) {
         ui,
         label.expand(1.),
         name,
-        theme::SMALL,
+        theme::FOOT,
         colors.secondary,
         &full,
     );

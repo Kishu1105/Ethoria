@@ -16,6 +16,7 @@ use crate::{
 };
 use eframe::egui::{Align2, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 
+#[derive(Clone)]
 enum Command {
     Queue(u64, Action),
     Pause(u64),
@@ -82,14 +83,21 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
                 .request_repaint_after(std::time::Duration::from_millis(40));
             return;
         }
+        let msg = if !filter.is_empty() {
+            "No matching downloads"
+        } else {
+            match state.category {
+                Category::Active => "No active downloads",
+                Category::Queued => "Your queue is empty",
+                Category::Paused => "No paused downloads",
+                Category::Completed => "No completed downloads",
+                _ => "No matching downloads",
+            }
+        };
         ui.painter().text(
             bounds.center(),
             Align2::CENTER_CENTER,
-            if queued && filter.is_empty() {
-                "No queued downloads"
-            } else {
-                "No matching downloads"
-            },
+            msg,
             theme::strong(theme::TITLE),
             colors.muted,
         );
@@ -102,24 +110,33 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
     child.spacing_mut().item_spacing.y = 0.;
     ScrollArea::vertical()
         .auto_shrink([false, false])
-        .show_rows(&mut child, 82., count, |ui, range| {
-            next = range.end >= count;
-            for i in range {
+        .show_viewport(&mut child, |ui, viewport| {
+            let origin = ui.max_rect().min;
+            let width = ui.available_width() - 10.;
+            let mut y = 0.;
+            for i in 0..count {
                 let record = matches.as_ref().map_or_else(|| &records[i], |rows| rows[i]);
-                let (rect, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 82.), Sense::hover());
+                let h = height(record.current.status);
+                let top = y;
+                y += h;
+                if y <= viewport.top() || top >= viewport.bottom() {
+                    continue;
+                }
+                next = i + 1 == count;
+                let rect = Rect::from_min_size(origin + vec2(0., top), vec2(width, h));
                 let row_ui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(record.id));
                 if let Some(action) = row(
                     &row_ui,
-                    rect.shrink2(vec2(6., 0.)),
+                    rect,
                     record,
                     colors,
                     &state.library.schedule,
                     state.library.resume_pending(record.id),
                 ) {
-                    command = Some(action);
+                    command = Some(action)
                 }
             }
+            ui.set_min_height(y);
         });
     // A double-click can span two states. Do not apply its second click
     // to a new control that just appeared under the pointer.
@@ -174,8 +191,8 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
         Some(Command::Discard(_)) if state.library.cleaning() => {
             state.folder_error = Some("Finishing the previous cancellation. Please try again.")
         }
-        Some(Command::Discard(id)) => state.library.discard(id, false),
-        Some(Command::Cancel(id)) => state.library.cancel_id(id),
+        Some(Command::Discard(id)) => state.confirm = Some(Confirm::Cancel(id, true)),
+        Some(Command::Cancel(id)) => state.confirm = Some(Confirm::Cancel(id, false)),
         Some(Command::Retry(id)) if !state.library.can_launch(id) => {
             state.folder_error = Some("All available slots are in use. Try again when one opens.")
         }
@@ -213,376 +230,430 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
     ui.ctx().request_repaint();
 }
 
+fn height(status: Status) -> f32 {
+    if status.active() || matches!(status, Status::Paused(_)) {
+        theme::ROW
+    } else {
+        theme::SHORT_ROW
+    }
+}
+
 fn row(
     ui: &Ui,
     rect: Rect,
     record: &Record,
-    colors: Palette,
+    c: Palette,
     schedule: &Scheduler,
-    pending_resume: bool,
+    pending: bool,
 ) -> Option<Command> {
-    let current = &record.current;
-    let stats = current.progress;
+    use eframe::egui::{Id, Popup};
+    let id = record.id;
+    let s = &record.current;
+    let status = s.status;
+    let stats = s.progress;
     let p = ui.painter();
-    let left = rect.left() + 36.;
-    let right = rect.right();
-    let top = rect.top();
-    let icon = Category::from_filename(&current.name)
-        .map(category_icon)
-        .unwrap_or(Icon::Document);
-    icon.paint(p, rect.left_center() + vec2(11., 0.), colors.secondary);
-    p.line_segment(
-        [rect.left_bottom(), rect.right_bottom()],
-        Stroke::new(1., colors.line),
+    let y = rect.top();
+    let x = rect.right();
+    let center = rect.center().y;
+    let left = rect.left() + 48.;
+    let cell = |column: f32| {
+        Rect::from_center_size(
+            pos2(x - 20. - column * 36., center),
+            vec2(theme::TOOL, theme::TOOL),
+        )
+    };
+    let surface = ui.interact(rect, Id::unique(("row", id)), Sense::click());
+    if surface.hovered() {
+        p.rect_filled(rect, theme::COMPACT, c.base.lerp_to_gamma(c.text, 0.036));
+    }
+    p.hline(
+        rect.x_range(),
+        rect.bottom(),
+        Stroke::new(theme::HAIR, c.line),
     );
-
-    let active = current.status.active() || current.status == Status::Discarding;
-    let paused = matches!(current.status, Status::Paused(_));
-    let server_wait = current.server_wait();
-    let waiting = matches!(current.status, Status::Waiting(..));
-    let end = right
-        - if waiting {
-            244.
-        } else if paused {
-            222.
-        } else if matches!(current.status, Status::Completed | Status::Missing) {
-            180.
-        } else {
-            138.
-        };
-    let title = Rect::from_min_max(pos2(left, top + 9.), pos2(end - 68., top + 36.));
-    let path = record.request.folder.join(&current.name);
+    let icon = Category::from_filename(&s.name)
+        .map(category_icon)
+        .unwrap_or_else(|| {
+            if s.name
+                .rsplit('.')
+                .next()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
+            {
+                Icon::Disc
+            } else {
+                Icon::File
+            }
+        });
+    icon.draw(
+        p,
+        pos2(rect.left() + 20., center),
+        c.secondary,
+        theme::FILE_ICON / 17.,
+    );
+    let more = components::tool(ui, cell(0.), "More download actions", Icon::More, true, c);
+    let mut command = None;
+    let wait = s.server_wait();
+    if wait > 0 && matches!(status, Status::Paused(_) | Status::Failed(_)) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(1));
+    }
+    let can_cancel = matches!(
+        status,
+        Status::Connecting
+            | Status::Downloading
+            | Status::Resuming
+            | Status::Verifying
+            | Status::Waiting(..)
+            | Status::Paused(_)
+    );
+    let primary_enabled = wait == 0 || matches!(status, Status::Waiting(..));
+    let primary = match status {
+        Status::Downloading | Status::Waiting(..) => {
+            Some(("Pause download", Icon::Pause, Command::Pause(id)))
+        }
+        Status::Paused(_) if pending => Some(("Stay paused", Icon::Pause, Command::KeepPaused(id))),
+        Status::Paused(PauseReason::Restart(_)) => {
+            Some(("Restart download", Icon::Retry, Command::Restart(id)))
+        }
+        Status::Paused(reason) => Some((
+            match reason {
+                PauseReason::Unavailable => "Retry recovery",
+                PauseReason::Finish => "Finish saving",
+                _ => "Resume download",
+            },
+            Icon::Play,
+            Command::Resume(id),
+        )),
+        Status::Completed | Status::Missing => Some((
+            "Open containing folder",
+            Icon::Folder,
+            Command::Explore(record.request.folder.clone()),
+        )),
+        Status::Failed(_) | Status::Cancelled => {
+            Some(("Retry download", Icon::Retry, Command::Retry(id)))
+        }
+        Status::Locked | Status::Interrupted => {
+            Some(("New download", Icon::Plus, Command::Again(id)))
+        }
+        _ => None,
+    };
+    let primary_cell = cell(if can_cancel { 2. } else { 1. });
+    let with_bar = height(status) == theme::ROW;
+    let end = if with_bar {
+        cell(2.).left()
+    } else if primary.is_some() {
+        primary_cell.left()
+    } else {
+        cell(0.).left()
+    } - 12.;
+    let title = Rect::from_min_max(
+        pos2(left, y + 5.),
+        pos2(end - if with_bar { 66. } else { 0. }, y + 32.),
+    );
     components::clipped(
         ui,
         title,
-        &current.name,
-        theme::strong(theme::BODY.size),
-        colors.text,
-        &format!("{}\nNormal mode", path.display()),
+        &s.name,
+        theme::strong(15.),
+        c.text,
+        &format!(
+            "{}\nNormal mode",
+            record.request.folder.join(&s.name).display()
+        ),
     );
-
-    if current.status == Status::Queued {
-        let position = schedule.position(record.id)?;
-        let mut detail = format!("Queued   ·   {position} of {}", schedule.len());
-        if let Some(bytes) = stats.total {
-            detail.push_str(&format!("   ·   {}", size(bytes)))
+    let queue = schedule.position(id);
+    let detail = match status {
+        Status::Queued => format!(
+            "Queued   ·   {} of {}{}",
+            queue?,
+            schedule.len(),
+            stats
+                .total
+                .map_or_else(String::new, |b| format!("   ·   {}", size(b)))
+        ),
+        Status::Completed => format!("Completed   ·   {}", size(stats.bytes)),
+        Status::Missing => "File missing or unavailable".into(),
+        Status::Cancelled => format!("Cancelled   ·   {} received", size(stats.bytes)),
+        Status::Failed(message) => format!("Failed   ·   {message}"),
+        Status::Locked => "Cannot unlock source. Use a new URL.".into(),
+        Status::Interrupted => "Interrupted · Start a new copy. Old partial left untouched.".into(),
+        Status::Saving => "Saving pause…".into(),
+        Status::Discarding => "Discarding saved file…".into(),
+        Status::Unsaved(e) => e.to_owned(),
+        Status::Paused(_) if wait > 0 => format!("Wait {wait}s before resuming"),
+        Status::Paused(_) if pending => "Resume pending · Waiting for a slot".into(),
+        Status::Paused(reason) => match reason {
+            PauseReason::Ready if s.persistent => "Paused · Saved",
+            PauseReason::Ready => "Paused until exit",
+            PauseReason::Recovered => "Interrupted · Verified, ready to resume",
+            PauseReason::Finish => "Verified · Finish saving",
+            PauseReason::Start => "Interrupted · No data saved",
+            PauseReason::Unavailable => "Recovery required · Check destination",
+            PauseReason::Restart(e) | PauseReason::Retry(e) => e,
         }
-        p.text(
-            pos2(left, top + 52.),
-            Align2::LEFT_CENTER,
-            detail,
-            theme::SMALL,
-            colors.secondary,
+        .to_owned(),
+        Status::Connecting => "Connecting…".into(),
+        Status::Verifying => "Verifying saved bytes…".into(),
+        Status::Finalizing => "Finishing file…".into(),
+        Status::Resuming => "Requesting remaining bytes…".into(),
+        Status::Pausing => "Pausing…".into(),
+        Status::Cancelling => "Cancelling…".into(),
+        Status::Waiting(0, _) => "Retry ready · Waiting for a slot".into(),
+        Status::Waiting(n, _) => format!("Connection lost · Retrying in {n}s"),
+        Status::Downloading => format!(
+            "{}/s    ETA {}",
+            size(stats.rate),
+            stats.eta().map(time).unwrap_or_else(|| "—".into())
+        ),
+    };
+    if with_bar {
+        let track = Rect::from_min_max(pos2(left, y + 36.), pos2(end, y + 36. + theme::TRACK));
+        p.rect_filled(track, 2, c.border);
+        if let Some(f) = stats.fraction() {
+            let mut done = track;
+            done.set_width(track.width() * f as f32);
+            p.rect_filled(
+                done,
+                2,
+                if matches!(status, Status::Paused(_)) {
+                    c.muted
+                } else {
+                    c.text
+                },
+            );
+            p.text(
+                pos2(end, title.center().y),
+                Align2::RIGHT_CENTER,
+                format!("{:.1}%", (f * 1000.).floor() / 10.),
+                theme::CAPTION,
+                c.secondary,
+            );
+        } else {
+            for dx in (2..track.width() as usize).step_by(9) {
+                p.circle_filled(track.left_center() + vec2(dx as f32, 0.), 1.3, c.secondary);
+            }
+        }
+        let amount = format!(
+            "{} / {}",
+            size(stats.bytes),
+            stats.total.map(size).unwrap_or_else(|| "unknown".into())
         );
-        let rect = Rect::from_center_size(pos2(right - 51., top + 41.), vec2(102., 34.));
-        let response = components::button(ui, rect, "Queue actions", colors);
-        p.rect_filled(
-            rect,
-            theme::RADIUS,
-            if response.hovered() {
-                colors.selected
-            } else {
-                colors.hover
-            },
+        let split = left + (track.width() * 0.44).min(230.);
+        components::clipped(
+            ui,
+            Rect::from_min_max(pos2(left, y + 45.), pos2(split - 6., y + 68.)),
+            &amount,
+            theme::CAPTION,
+            c.secondary,
+            &amount,
         );
-        p.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "Actions  ···",
-            theme::BODY,
-            colors.text,
+        let font = if status == Status::Downloading {
+            theme::CAPTION
+        } else {
+            theme::META
+        };
+        let width = p
+            .layout_no_wrap(detail.clone(), font.clone(), c.secondary)
+            .size()
+            .x;
+        components::clipped(
+            ui,
+            Rect::from_min_max(
+                pos2(split.max(end - width - 1.), y + 45.),
+                pos2(end, y + 68.),
+            ),
+            &detail,
+            font,
+            c.secondary,
+            &detail,
         );
+    } else {
+        components::clipped(
+            ui,
+            Rect::from_min_max(pos2(left, y + 30.), pos2(end, y + 52.)),
+            &detail,
+            theme::META,
+            c.secondary,
+            &detail,
+        );
+    }
+    let cancel = || {
+        if matches!(status, Status::Paused(_)) {
+            Command::Discard(id)
+        } else {
+            Command::Cancel(id)
+        }
+    };
+    if can_cancel
+        && components::tool(
+            ui,
+            cell(1.),
+            "Cancel download and discard progress",
+            Icon::Stop,
+            true,
+            c,
+        )
+        .clicked()
+    {
+        command = Some(cancel())
+    }
+    let actions = |ui: &mut Ui| {
         let mut selected = None;
-        eframe::egui::Popup::menu(&response).show(|ui| {
-            ui.set_min_width(166.);
-            for (label, action, enabled) in [
+        if let Some(pos) = queue {
+            for (name, op, enabled) in [
                 ("Start Next", Action::Next, true),
-                ("Move Up", Action::Up, position > 1),
-                ("Move Down", Action::Down, position < schedule.len()),
-                ("Move to Top", Action::Top, position > 1),
-                ("Move to Bottom", Action::Bottom, position < schedule.len()),
+                ("Move Up", Action::Up, pos > 1),
+                ("Move Down", Action::Down, pos < schedule.len()),
+                ("Move to Top", Action::Top, pos > 1),
+                ("Move to Bottom", Action::Bottom, pos < schedule.len()),
                 ("Remove from Queue", Action::Remove, true),
             ] {
-                if action == Action::Remove {
+                if op == Action::Remove {
                     ui.separator();
                 }
-                if ui
-                    .add_enabled(enabled, eframe::egui::Button::new(label))
-                    .clicked()
-                {
-                    selected = Some(Command::Queue(record.id, action));
-                    ui.close();
+                if components::item(ui, name, enabled) {
+                    selected = Some(Command::Queue(id, op))
                 }
             }
-        });
-        return selected;
-    }
-
-    let action = Rect::from_center_size(pos2(right - 43., top + 41.), vec2(86., 34.));
-    let mut command = None;
-    let details = match current.status {
-        Status::Saving => "Saving pause…".into(),
-        Status::Locked | Status::Interrupted => {
-            let locked = current.status == Status::Locked;
-            if components::action(
-                ui,
-                action.translate(vec2(-39., 0.)),
-                if locked { "New URL" } else { "Again" },
-                None,
-                false,
-                colors,
-            ) {
-                command = Some(Command::Again(record.id))
-            }
-            if locked {
-                "Cannot unlock source. Use a new URL for a fresh download."
-            } else {
-                "Interrupted · Start a new copy. Old partial left untouched."
-            }
-            .into()
+            return selected;
         }
-        Status::Completed | Status::Missing => {
-            if components::action(
-                ui,
-                action.translate(vec2(-77., 0.)),
-                "Again",
-                None,
-                false,
-                colors,
-            ) {
-                command = Some(Command::Again(record.id))
-            }
-            if components::icon_button(
-                ui,
-                Rect::from_center_size(pos2(right - 53., top + 41.), vec2(34., 34.)),
-                "Open containing folder",
-                Icon::Folder,
-                colors,
-            ) {
-                command = Some(Command::Explore(record.request.folder.clone()));
-            }
-            if current.status == Status::Missing {
-                "File missing or unavailable".to_owned()
-            } else {
-                format!("Completed   ·   {}", size(stats.bytes))
+        if let Some((label, _, op)) = &primary
+            && components::item(ui, label, primary_enabled)
+        {
+            selected = Some(op.clone())
+        }
+        if matches!(status, Status::Waiting(_, false)) && components::item(ui, "Retry now", true) {
+            selected = Some(Command::RetryNow(id))
+        }
+        if matches!(status, Status::Paused(_))
+            && !pending
+            && stats.bytes > 0
+            && s.receipt
+                .as_ref()
+                .is_some_and(|r| !r.sealed && r.resumable())
+            && components::item(ui, "Replace URL", true)
+        {
+            selected = Some(Command::Replace(id))
+        }
+        if matches!(status, Status::Completed | Status::Missing)
+            && components::item(ui, "Download again", true)
+        {
+            selected = Some(Command::Again(id))
+        }
+        if can_cancel {
+            ui.separator();
+            if components::item(ui, "Cancel download…", true) {
+                selected = Some(cancel())
             }
         }
-        Status::Cancelled | Status::Failed(_) => {
-            if components::action(
-                ui,
-                action.translate(vec2(-39., 0.)),
-                "Retry",
-                None,
-                false,
-                colors,
-            ) {
-                command = Some(Command::Retry(record.id));
-            }
-            match current.status {
-                Status::Failed(message) => format!("Failed   ·   {message}"),
-                _ => format!("Cancelled   ·   {} received", size(stats.bytes)),
-            }
-        }
-        status => {
-            if matches!(
+        if !status.active()
+            && !matches!(
                 status,
-                Status::Connecting
-                    | Status::Downloading
-                    | Status::Resuming
-                    | Status::Verifying
-                    | Status::Waiting(..)
-            ) && components::action(ui, action, "Cancel", None, false, colors)
-            {
-                command = Some(Command::Cancel(record.id))
-            }
-            let icon = Rect::from_center_size(pos2(right - 126., top + 41.), vec2(34., 34.));
-            if matches!(status, Status::Waiting(_, false))
-                && components::action(
-                    ui,
-                    action.translate(vec2(-148., 0.)),
-                    "Retry now",
-                    None,
-                    false,
-                    colors,
-                )
-            {
-                command = Some(Command::RetryNow(record.id))
-            }
-            if (status == Status::Downloading || waiting)
-                && components::icon_button(ui, icon, "Pause download", Icon::Pause, colors)
-            {
-                command = Some(Command::Pause(record.id))
-            }
-            if let Status::Paused(reason) = status {
-                let replace = current
-                    .receipt
-                    .as_ref()
-                    .is_some_and(|r| !r.sealed && r.resumable())
-                    && stats.bytes > 0;
-                let y = if replace { top + 6. } else { top + 24. };
-                if replace
-                    && !pending_resume
-                    && components::action(
-                        ui,
-                        Rect::from_min_size(pos2(right - 214., top + 44.), vec2(176., 26.)),
-                        "Replace URL",
-                        None,
-                        false,
-                        colors,
-                    )
-                {
-                    command = Some(Command::Replace(record.id))
-                }
-                let resume = Rect::from_min_size(pos2(right - 214., y), vec2(97., 34.));
-                if server_wait > 0 {
-                    p.text(
-                        resume.center(),
-                        Align2::CENTER_CENTER,
-                        format!("Wait {server_wait}s"),
-                        theme::CAPTION,
-                        colors.secondary,
-                    );
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_secs(1));
-                } else if pending_resume {
-                    if components::action(ui, resume, "Stay paused", None, false, colors) {
-                        command = Some(Command::KeepPaused(record.id))
-                    }
-                } else if matches!(reason, PauseReason::Restart(_)) {
-                    if components::action(ui, resume, "Restart", None, false, colors) {
-                        command = Some(Command::Restart(record.id))
-                    }
-                } else if components::action(
-                    ui,
-                    resume,
-                    if reason == PauseReason::Finish {
-                        "Finish"
-                    } else if reason == PauseReason::Unavailable {
-                        "Retry"
-                    } else {
-                        "Resume"
-                    },
-                    Some(Icon::Play),
-                    false,
-                    colors,
-                ) {
-                    command = Some(Command::Resume(record.id))
-                }
-                if components::action(
-                    ui,
-                    Rect::from_min_size(pos2(right - 110., y), vec2(72., 34.)),
-                    "Cancel",
-                    None,
-                    false,
-                    colors,
-                ) {
-                    command = Some(Command::Discard(record.id))
-                }
-                let info = match reason {
-                    _ if pending_resume => "Resume pending · Waiting for a queue slot.",
-                    PauseReason::Recovered => "Interrupted · Saved data verified. Ready to resume.",
-                    PauseReason::Finish => "Verified · Finish saving without downloading again.",
-                    PauseReason::Start => "Interrupted before any data arrived. Resume to retry.",
-                    PauseReason::Unavailable => {
-                        "Destination unavailable. Reconnect or unlock it and retry."
-                    }
-                    PauseReason::Ready if current.persistent => "Saved · Resume when ready.",
-                    PauseReason::Ready => "Saved until you exit Ethoria.",
-                    PauseReason::Restart(msg) | PauseReason::Retry(msg) => msg,
-                };
-                components::clipped(
-                    ui,
-                    Rect::from_min_max(pos2(left, top + 49.), pos2(end, top + 70.)),
-                    info,
-                    theme::CAPTION,
-                    colors.secondary,
-                    info,
-                );
-            }
-            let y = top + if paused { 73. } else { 67. };
-            let bar = Rect::from_min_max(pos2(left, y), pos2(end, y + 3.));
-            p.rect_filled(bar, 2, colors.border);
-            if let Some(fraction) = stats.fraction() {
-                let mut done = bar;
-                done.set_width(bar.width() * fraction as f32);
-                p.rect_filled(done, 2, colors.text);
-                let percent = (fraction * 1000.).floor() / 10.;
-                p.text(
-                    pos2(end, top + 22.),
-                    Align2::RIGHT_CENTER,
-                    format!("{percent:.1}%"),
-                    theme::CAPTION,
-                    colors.secondary,
-                );
-            } else {
-                // A static dotted track distinguishes an unknown length from 0%.
-                for x in (0..bar.width() as usize).step_by(9) {
-                    p.circle_filled(
-                        bar.left_center() + vec2(x as f32, 0.),
-                        1.4,
-                        colors.secondary,
-                    );
-                }
-            }
-            match status {
-                Status::Paused(_) => format!(
-                    "Paused   ·   {} / {}   ·   0 B/s",
-                    size(stats.bytes),
-                    stats.total.map(size).unwrap_or_else(|| "unknown".into())
-                ),
-                Status::Pausing => "Pausing…".into(),
-                Status::Resuming => "Requesting remaining bytes…".into(),
-                Status::Verifying => "Verifying downloaded data…".into(),
-                Status::Finalizing => "Finishing file…".into(),
-                Status::Waiting(0, _) => "Retry ready · Waiting for a free slot".into(),
-                Status::Waiting(n, _) => format!(
-                    "Connection lost · Retrying in {n}s · {} saved",
-                    size(stats.bytes)
-                ),
-                Status::Discarding => "Discarding saved file…".into(),
-                Status::Connecting => "Connecting…".into(),
-                Status::Cancelling => "Cancelling…".into(),
-                _ => {
-                    let total = stats.total.map(size).unwrap_or_else(|| "unknown".into());
-                    let eta = stats.eta().map(time).unwrap_or_else(|| "unknown".into());
-                    format!(
-                        "Downloading   ·   {} / {total}   ·   {}/s   ·   ETA {eta}",
-                        size(stats.bytes),
-                        size(stats.rate)
-                    )
-                }
-            }
+                Status::Saving | Status::Discarding | Status::Unsaved(_)
+            )
+            && components::item(ui, "Remove from history", true)
+        {
+            selected = Some(Command::Remove(id))
         }
+        if selected.is_none() && primary.is_none() && !can_cancel {
+            ui.label(&detail);
+        }
+        selected
     };
-    let detail = if paused {
-        Rect::from_min_max(pos2(left, top + 30.), pos2(end, top + 50.))
-    } else {
-        Rect::from_min_max(pos2(left, top + 35.), pos2(end, top + 63.))
-    };
-    components::clipped(
-        ui,
-        detail,
-        &details,
-        theme::SMALL,
-        colors.secondary,
-        &details,
-    );
-    let remove = Rect::from_center_size(pos2(right - 16., top + 41.), vec2(32., 34.));
-    if !active
-        && current.status != Status::Saving
-        && components::icon_button(
-            ui,
-            remove,
-            if paused {
-                "Remove and discard saved progress"
-            } else {
-                "Remove from list"
-            },
-            Icon::Close,
-            colors,
-        )
-    {
-        command = Some(Command::Remove(record.id));
+    for popup in [
+        Popup::menu(&more).id(Id::unique(("options", id))),
+        Popup::context_menu(&surface).id(Id::unique(("context", id))),
+    ] {
+        if let Some(response) = popup.show(actions)
+            && response.inner.is_some()
+        {
+            command = response.inner
+        }
+    }
+    if let Some((label, icon, op)) = primary {
+        let tip = if primary_enabled {
+            label
+        } else {
+            "Wait for the server retry timer to finish"
+        };
+        if components::tool(ui, primary_cell, tip, icon, primary_enabled, c).clicked()
+            && primary_enabled
+        {
+            command = Some(op)
+        }
     }
     command
+}
+#[test]
+fn mixed_rows_keep_metadata_inside_minimum_width() {
+    use crate::download::Request;
+    use eframe::egui::{Context, RawInput, Shape, Theme};
+    let mut state = AppState::default();
+    let dir = tempfile::tempdir().unwrap();
+    state
+        .library
+        .enqueue(
+            vec![Request {
+                url: "http://127.0.0.1:1/sample.iso".parse().unwrap(),
+                edited: None,
+                folder: dir.path().into(),
+            }],
+            false,
+        )
+        .unwrap();
+    let ctx = Context::default();
+    theme::install(&ctx, Theme::Dark, theme::fonts());
+    let mut out = ctx.run_ui(RawInput::default(), |ui| {
+        let mut r = state.library.records()[0].clone();
+        r.current.name = "Desktop-".repeat(25) + ".iso";
+        r.current.progress.total = Some(u64::MAX);
+        r.current.progress.bytes = 1 << 48;
+        r.current.progress.rate = 1 << 34;
+        let mut y = 0.;
+        for (i, status) in [
+            Status::Downloading,
+            Status::Downloading,
+            Status::Downloading,
+            Status::Paused(PauseReason::Recovered),
+            Status::Interrupted,
+            Status::Completed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            r.id = i as u64 + 10;
+            r.current.status = status;
+            let rect = Rect::from_min_size(pos2(0., y), vec2(610., height(status)));
+            let child = ui.new_child(UiBuilder::new().id_salt(i).max_rect(rect));
+            assert!(
+                row(
+                    &child,
+                    rect,
+                    &r,
+                    Palette::new(Theme::Dark),
+                    &state.library.schedule,
+                    false
+                )
+                .is_none()
+            );
+            y += rect.height();
+        }
+    });
+    out.textures_delta.clear();
+    let mut labels = Vec::new();
+    for shape in out.shapes {
+        if let Shape::Text(t) = shape.shape {
+            assert!(t.pos.x + t.galley.size().x <= 611.);
+            labels.push(t.galley.text().to_owned());
+        }
+    }
+    assert_eq!(labels.iter().filter(|s| s.contains("ETA")).count(), 3);
+    assert!(labels.iter().any(|s| s.starts_with("Completed")));
+    assert_eq!(
+        labels
+            .iter()
+            .filter(|s| s.starts_with("Interrupted"))
+            .count(),
+        2
+    );
 }

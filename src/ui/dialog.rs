@@ -20,7 +20,7 @@ fn category_hint(url: &str) -> Option<Category> {
     Category::from_filename(&filename::suggestion(&parsed))
 }
 
-fn modal(id: &str, colors: Palette) -> Modal {
+pub(super) fn modal(id: &str, colors: Palette) -> Modal {
     Modal::new(Id::unique(id))
         .backdrop_color(theme::BLACK.gamma_multiply(0.68))
         .frame(
@@ -43,7 +43,7 @@ pub fn show(ctx: &Context, state: &mut AppState, colors: Palette, opening: bool)
     let mut start = false;
     let mut browse = false;
     let response = modal("new-download", colors).show(ctx, |ui| {
-        let (body, _) = ui.allocate_exact_size(vec2(464., 456.), Sense::hover());
+        let (body, _) = ui.allocate_exact_size(vec2(464., 440.), Sense::hover());
         let at = |x, y| body.min + vec2(x, y);
         let field = |y| Rect::from_min_size(at(0., y), vec2(body.width(), CONTROL));
         ui.painter().text(
@@ -115,6 +115,21 @@ pub fn show(ctx: &Context, state: &mut AppState, colors: Palette, opening: bool)
                             eframe::egui::TextEdit::multiline(&mut input.text)
                                 .id(Id::unique("multi-links"))
                                 .desired_width(444.)
+                                .frame(
+                                    Frame::new()
+                                        .fill(colors.base)
+                                        .inner_margin(8)
+                                        .corner_radius(theme::RADIUS)
+                                        .stroke(Stroke::new(
+                                            1.,
+                                            if ui.memory(|m| m.has_focus(Id::unique("multi-links")))
+                                            {
+                                                colors.secondary
+                                            } else {
+                                                colors.border
+                                            },
+                                        )),
+                                )
                                 .desired_rows(5)
                                 .hint_text("https://")
                                 .font(theme::BODY),
@@ -126,10 +141,11 @@ pub fn show(ctx: &Context, state: &mut AppState, colors: Palette, opening: bool)
                     }
                 });
             let batch = &input.parsed;
+            let issues = batch.issues.len();
             let count = format!(
-                "{} valid  ·  {} issues",
+                "{} valid  ·  {issues} {}",
                 batch.urls.len(),
-                batch.issues.len()
+                if issues == 1 { "issue" } else { "issues" }
             );
             ui.painter().text(
                 at(464., 59.),
@@ -139,7 +155,7 @@ pub fn show(ctx: &Context, state: &mut AppState, colors: Palette, opening: bool)
                 colors.secondary,
             );
             if let Some((line, why)) = batch.issues.first() {
-                details = format!("Line {line}: {why} Correct all issues before adding.");
+                details = format!("Line {line} · {why}");
             } else if batch.urls.is_empty() {
                 details = "Paste one HTTP or HTTPS link per line.".into();
             } else {
@@ -250,19 +266,19 @@ pub fn show(ctx: &Context, state: &mut AppState, colors: Palette, opening: bool)
         };
         components::clipped(
             ui,
-            Rect::from_min_max(at(0., 348.), at(464., 384.)),
+            Rect::from_min_max(at(0., 340.), at(464., 380.)),
             message,
-            theme::SMALL,
+            theme::META,
             colors.secondary,
             message,
         );
 
-        let cancel = Rect::from_min_size(at(206., 416.), vec2(92., CONTROL));
+        let cancel = Rect::from_min_size(at(206., 400.), vec2(92., CONTROL));
         if components::action(ui, cancel, "Cancel", None, false, colors) {
             ui.close();
         }
         let valid = !pending && validation.is_ok();
-        let submit = Rect::from_min_size(at(308., 416.), vec2(156., CONTROL));
+        let submit = Rect::from_min_size(at(308., 400.), vec2(156., CONTROL));
         let label = if !immediate {
             "Add to Queue"
         } else if state.multiple.is_some() {
@@ -274,7 +290,7 @@ pub fn show(ctx: &Context, state: &mut AppState, colors: Palette, opening: bool)
             if immediate
                 && components::action(
                     ui,
-                    Rect::from_min_size(at(0., 416.), vec2(150., CONTROL)),
+                    Rect::from_min_size(at(0., 400.), vec2(150., CONTROL)),
                     "Add to Queue",
                     None,
                     false,
@@ -354,6 +370,11 @@ pub fn show(ctx: &Context, state: &mut AppState, colors: Palette, opening: bool)
 
 pub fn confirm(ctx: &Context, state: &mut AppState, colors: Palette, action: Confirm) {
     let (title, desc, button) = match action {
+        Confirm::Cancel(..) => (
+            "Cancel download?",
+            "Cancelling discards unfinished progress.",
+            "Cancel download",
+        ),
         Confirm::Clear(all) => (
             if all {
                 "Clear inactive history?"
@@ -406,6 +427,8 @@ pub fn confirm(ctx: &Context, state: &mut AppState, colors: Palette, action: Con
             Rect::from_min_size(area.min + vec2(108., 0.), vec2(116., CONTROL)),
             if matches!(action, Confirm::Clear(_)) {
                 "Keep history"
+            } else if matches!(action, Confirm::Cancel(..)) {
+                "Go back"
             } else {
                 "Keep paused"
             },
@@ -429,6 +452,8 @@ pub fn confirm(ctx: &Context, state: &mut AppState, colors: Palette, action: Con
     } else if accepted {
         state.confirm = None;
         match action {
+            Confirm::Cancel(id, true) => state.library.discard(id, false),
+            Confirm::Cancel(id, false) => state.library.cancel_id(id),
             Confirm::Clear(all) => state.library.clear(all),
             Confirm::Restart(id) => super::download_row::continue_download(state, id, true),
             Confirm::Remove(id) => state.library.discard(id, true),

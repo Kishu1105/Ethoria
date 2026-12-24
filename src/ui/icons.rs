@@ -48,6 +48,13 @@ pub fn window_icon() -> IconData {
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    More,
+    Down,
+    Stop,
+    Retry,
+    Gear,
+    Disc,
+    File,
     Grid,
     Queue,
     Download,
@@ -72,8 +79,11 @@ pub enum Icon {
 impl Icon {
     /// Stroke icons share a 20-point grid with the origin at the center.
     pub fn paint(self, p: &Painter, center: Pos2, color: Color32) {
-        let stroke = Stroke::new(1.5, color);
-        let pt = |x: f32, y: f32| center + vec2(x, y);
+        self.draw(p, center, color, 1.);
+    }
+    pub fn draw(self, p: &Painter, center: Pos2, color: Color32, scale: f32) {
+        let stroke = Stroke::new(1.5 * scale.sqrt(), color);
+        let pt = |x: f32, y: f32| center + vec2(x, y) * scale;
         let line = |x, y, u, v| {
             p.line_segment([pt(x, y), pt(u, v)], stroke);
         };
@@ -85,13 +95,44 @@ impl Icon {
         };
         let outline = |x, y, w, h, radius: u8| {
             p.rect_stroke(
-                Rect::from_min_size(pt(x, y), vec2(w, h)),
+                Rect::from_min_size(pt(x, y), vec2(w, h) * scale),
                 radius,
                 stroke,
                 StrokeKind::Middle,
             );
         };
         match self {
+            Self::More => {
+                for x in [-5., 0., 5.] {
+                    p.circle_filled(pt(x, 0.), 1.45, color);
+                }
+            }
+            Self::Down => path(&[(-5., -2.), (0., 3.), (5., -2.)]),
+            Self::Stop => {
+                p.rect_filled(Rect::from_center_size(center, vec2(11., 11.)), 2, color);
+            }
+            Self::Disc => {
+                for r in [8., 2.] {
+                    p.circle_stroke(center, r * scale, stroke);
+                }
+                line(3., -3., 4.5, -4.5);
+            }
+            Self::Gear => {
+                for r in [6.3, 2.2] {
+                    p.circle_stroke(center, r, stroke);
+                }
+                for i in 0..8 {
+                    let d = eframe::egui::Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4);
+                    p.line_segment([center + d * 6., center + d * 8.8], Stroke::new(2.4, color));
+                }
+            }
+            Self::Retry => {
+                for i in 0..19 {
+                    let at = |j: i32| center + eframe::egui::Vec2::angled(j as f32 * 0.275) * 7.;
+                    p.line_segment([at(i), at(i + 1)], stroke);
+                }
+                path(&[(2., -9.), (5., -6.), (1., -3.)]);
+            }
             Self::Queue => {
                 for y in [-6., 0., 6.] {
                     p.circle_filled(pt(-7., y), 1.15, color);
@@ -144,7 +185,7 @@ impl Icon {
                 path(&[(-6.5, -3.), (-6.5, 6.), (6.5, 6.), (6.5, -3.)]);
                 line(-2., 0.5, 2., 0.5);
             }
-            Self::Zip | Self::Document => {
+            Self::Zip | Self::Document | Self::File => {
                 path(&[
                     (-6., -7.5),
                     (2., -7.5),
@@ -160,7 +201,7 @@ impl Icon {
                         line(x, y, x + 1., y);
                     }
                     outline(-2., 2.5, 2.5, 2., 1);
-                } else {
+                } else if matches!(self, Self::Document) {
                     line(-3., 0., 3., 0.);
                     line(-3., 3.5, 1., 3.5);
                 }

@@ -1,3 +1,4 @@
+pub mod bandwidth;
 mod client;
 mod engine;
 pub mod filename;
@@ -191,8 +192,13 @@ pub struct Library {
 }
 
 impl Library {
-    pub fn restore(journal: Journal, next_id: u64) -> Self {
+    pub fn restore(mut journal: Journal, next_id: u64) -> Self {
+        let mut engine = engine::Engine::default();
+        for (id, limit) in journal.speeds.drain(..) {
+            engine.bandwidth.set(id, limit);
+        }
         Self {
+            engine,
             restoring: true,
             limit: journal.prefs.simultaneous,
             journal: Some(journal),

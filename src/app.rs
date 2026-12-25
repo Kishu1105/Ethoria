@@ -82,6 +82,7 @@ pub enum Confirm {
 
 pub struct AppState {
     pub settings: bool,
+    pub speed_editor: Option<crate::ui::speed::Editor>,
     pub category: Category,
     pub theme: Theme,
     pub mode: DownloadMode,
@@ -104,6 +105,7 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             settings: false,
+            speed_editor: None,
             category: Category::All,
             theme: Theme::Dark,
             mode: DownloadMode::default(),

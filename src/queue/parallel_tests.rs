@@ -372,6 +372,7 @@ fn concurrent_process_loss() {
             .parse()
             .unwrap();
         lib.enqueue(requests(root, port, 5), true).unwrap();
+        assert!(lib.set_speed_limit(1, crate::download::bandwidth::Limit::stored(20_000_000)));
         until(|| {
             lib.poll();
             false
@@ -426,6 +427,7 @@ fn concurrent_process_loss() {
         .write_all(b"modified")
         .unwrap();
     let mut lib = fresh(root);
+    assert_eq!(lib.speed_limit(1).bytes(), 20_000_000);
     assert_eq!(lib.schedule.ids, [4, 5]);
     silent(&server);
     assert_ne!(
@@ -779,3 +781,5 @@ fn rapid_group_commands_do_not_duplicate_workers() {
     }
     close(lib, root)
 }
+#[path = "bandwidth_tests.rs"]
+mod bandwidth_tests;

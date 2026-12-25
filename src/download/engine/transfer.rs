@@ -100,7 +100,7 @@ pub(super) async fn run(
             &url,
             entry.offset,
             s.progress.total,
-            &receipt.stamp.digest,
+            (&receipt.stamp.digest, &job.flow),
             &mut backoff,
         );
         let verified = tokio::select! {
@@ -127,6 +127,7 @@ pub(super) async fn run(
             job.events.send_replace(s.clone());
         }
         let result = attempt(client, job, s, retained, &mut backoff).await;
+        job.flow.release();
         backoff.release();
         // In-memory sessions have no recovery journal. Keep the manual
         // interruption behaviour for these sessions.
@@ -403,6 +404,10 @@ async fn attempt(
     let periodic = job.writer.is_some();
     #[cfg(test)]
     let periodic = periodic && std::env::var_os("ETHORIA_TEST_BASELINE_ONLY").is_none();
+    // Keep at most one response frame. A sampling tick can interrupt a wait
+    // without dropping the unconsumed suffix or the reader's FIFO position.
+    let mut frame = None;
+    let mut cursor = 0;
     let outcome = loop {
         // Check on the regular sampling tick too, including a stalled stream.
         if periodic
@@ -426,22 +431,30 @@ async fn attempt(
                 s.progress.rate=meter.sample(Instant::now(),s.progress.bytes-start);
                 job.events.send_modify(|latest| latest.progress = s.progress);
             }
-            part=response.chunk()=>{
-                let bytes=match part{
-                    Ok(Some(bytes))=>bytes,
+            part=async {
+                if frame.is_none(){frame=response.chunk().await?;}
+                let Some(data)=frame.as_ref() else{return Ok::<_,reqwest::Error>(None)};
+                Ok(Some(job.flow.take(data.len()-cursor).await))
+            }=>{
+                let count=match part{
+                    Ok(Some(n))=>n,
                     Ok(None) if s.progress.total.is_none_or(|n|n==s.progress.bytes)=>break Ok(false),
                     Ok(None)=>{backoff.disconnected();break Err(INTERRUPTED)},
                     Err(e)=>break Err(backoff.network(&e)),
                 };
-                let next=s.progress.bytes.checked_add(bytes.len() as u64).ok_or("File too large.")?;
+                let data=frame.as_ref().ok_or(WORKER_ERROR)?;
+                let bytes=&data[cursor..cursor+count];
+                let next=s.progress.bytes.checked_add(count as u64).ok_or("File too large.")?;
                 if s.progress.total.is_some_and(|total|next>total){
                     if !resuming && entry.offset==0{return Err("The file exceeded its expected length.")}
                     entry.file.rollback(entry.offset)?;
                     s.progress.bytes=entry.offset;
                     return Ok(Status::Paused(PauseReason::Restart("Wrong response length. Restart is required.")))
                 }
-                entry.file.write(&bytes).inspect_err(|_|s.hold_queue=Some(Hold::Destination))?;
+                entry.file.write(bytes).inspect_err(|_|s.hold_queue=Some(Hold::Destination))?;
                 s.progress.bytes=next;
+                cursor+=count;
+                if cursor==data.len(){frame=None;cursor=0}
             }
         }
     };

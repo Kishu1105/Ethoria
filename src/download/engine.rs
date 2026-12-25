@@ -25,6 +25,7 @@ pub enum Slot {
 }
 pub const LEND_SECONDS: u64 = 10;
 struct Job {
+    flow: super::bandwidth::Flow,
     host: watch::Sender<String>,
     grant: Option<Arc<tokio::sync::Notify>>,
     hosts: super::retry::Hosts,
@@ -117,6 +118,7 @@ impl Cleanup {
 
 #[derive(Default)]
 pub struct Engine {
+    pub bandwidth: super::bandwidth::Bandwidth,
     pub hosts: super::retry::Hosts,
     generation: u64,
     queue: Option<mpsc::Sender<Job>>,
@@ -178,6 +180,7 @@ impl Engine {
         let (report_host, host) = watch::channel(host);
         let grant = lend.then(|| Arc::new(tokio::sync::Notify::new()));
         let job = Job {
+            flow: self.bandwidth.flow(record.id),
             host: report_host,
             grant: grant.clone(),
             hosts: self.hosts.clone(),

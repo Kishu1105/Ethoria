@@ -157,7 +157,7 @@ impl Resource {
         url: &Url,
         offset: u64,
         total: Option<u64>,
-        digest: &[u8; 32],
+        (digest, flow): (&[u8; 32], &super::bandwidth::Flow),
         retry: &mut Backoff,
     ) -> Result<Self, &'static str> {
         const REFUSED: &str =
@@ -206,7 +206,12 @@ impl Resource {
         let mut left = offset;
         while let Some(bytes) = response.chunk().await.map_err(|_| REFUSED)? {
             left = left.checked_sub(bytes.len() as u64).ok_or(REFUSED)?;
-            hash.update(&bytes);
+            let mut tail = &bytes[..];
+            while !tail.is_empty() {
+                let n = flow.take(tail.len()).await;
+                hash.update(&tail[..n]);
+                tail = &tail[n..];
+            }
         }
         if left != 0 || hash.finish().as_ref() != digest {
             return Err(REFUSED);

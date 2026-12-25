@@ -4,7 +4,7 @@ mod database;
 mod protection;
 #[cfg(test)]
 mod tests;
-use crate::download::Record;
+use crate::download::{Record, bandwidth::Limit};
 use database::{Database, Page, Remaining};
 use std::{
     collections::VecDeque,
@@ -67,6 +67,7 @@ pub struct Preferences {
 }
 #[derive(Clone)]
 pub enum Change {
+    Speed(u64, Limit),
     Queue(crate::queue::Edit),
     Save(Box<Record>),
     Remove(u64),
@@ -94,6 +95,7 @@ impl Writer {
     }
 }
 pub struct Journal {
+    pub speeds: Vec<(u64, Limit)>,
     tx: tokio::sync::mpsc::Sender<Operation>,
     rx: Receiver<Result<Option<Page>>>,
     queue: VecDeque<Change>,
@@ -111,7 +113,8 @@ impl Journal {
         thread::Builder::new()
             .name("ethoria-history".into())
             .spawn(move || {
-                let setup = Database::open(&root).and_then(|db| Ok((db.boot()?, db)));
+                let setup =
+                    Database::open(&root).and_then(|db| Ok(((db.boot()?, db.speeds()?), db)));
                 let (boot, mut db) = match setup {
                     Ok(v) => v,
                     Err(e) => {
@@ -131,6 +134,7 @@ impl Journal {
                         }
                     };
                     let result = match change {
+                        Change::Speed(id, value) => db.set_speed(id, value).map(|_| None),
                         Change::Queue(edit) => db.queue_edit(&edit).map(|_| None),
                         Change::Load(cursor) => db.page(cursor).map(Some),
                         Change::Save(r) => db.save(&r).map(|_| None),
@@ -145,10 +149,11 @@ impl Journal {
             })?;
         // Called before the event loop exists. Only preferences and the ID
         // high-water mark are needed to create the native window.
-        let (id, prefs) = ready
+        let ((id, prefs), speeds) = ready
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| WORKER)??;
         let mut j = Self {
+            speeds,
             tx,
             rx: results,
             queue: VecDeque::new(),

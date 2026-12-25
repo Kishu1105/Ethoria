@@ -10,7 +10,7 @@ use eframe::egui::{Align2, Context, Rect, Sense, Theme, vec2};
 pub fn show(ctx: &Context, state: &mut AppState, c: Palette) {
     let before = state.theme;
     let response = dialog::modal("settings", c).show(ctx, |ui| {
-        let (body, _) = ui.allocate_exact_size(vec2(440., 410.), Sense::hover());
+        let (body, _) = ui.allocate_exact_size(vec2(440., 456.), Sense::hover());
         let at = |x, y| body.min + vec2(x, y);
         let field = |y| Rect::from_min_size(at(228., y), vec2(212., CONTROL));
         let label = |y, text: &str, font, color| {
@@ -54,21 +54,28 @@ pub fn show(ctx: &Context, state: &mut AppState, c: Palette) {
             &mut state.library,
             c,
         );
-        label(209., "Default mode", theme::SMALL, c.text);
-        components::modes(ui, field(189.), &mut state.mode, c);
+        label(207., "Global speed limit", theme::SMALL, c.text);
+        super::speed::control(
+            ui,
+            Rect::from_min_size(at(282., 191.), vec2(158., TOOL)),
+            state,
+            c,
+        );
+        label(255., "Default mode", theme::SMALL, c.text);
+        components::modes(ui, field(235.), &mut state.mode, c);
         if state.mode == crate::models::DownloadMode::Prism {
             label(
-                235.,
+                281.,
                 "Prism is a preview. Select Normal to download.",
                 theme::META,
                 c.secondary,
             );
         }
-        label(268., "APPEARANCE", theme::CAPTION, c.muted);
-        label(303., "Theme", theme::SMALL, c.text);
+        label(314., "APPEARANCE", theme::CAPTION, c.muted);
+        label(349., "Theme", theme::SMALL, c.text);
         components::segments(
             ui,
-            field(283.),
+            field(329.),
             &mut state.theme,
             [
                 (Theme::Light, "Light", Icon::Sun),
@@ -76,16 +83,16 @@ pub fn show(ctx: &Context, state: &mut AppState, c: Palette) {
             ],
             c,
         );
-        label(352., "ABOUT", theme::CAPTION, c.muted);
+        label(398., "ABOUT", theme::CAPTION, c.muted);
         label(
-            384.,
+            430.,
             concat!("Ethoria Download Manager  ·  v", env!("CARGO_PKG_VERSION")),
             theme::SMALL,
             c.secondary,
         );
         if components::action(
             ui,
-            Rect::from_min_size(at(346., 364.), vec2(94., CONTROL)),
+            Rect::from_min_size(at(346., 410.), vec2(94., CONTROL)),
             "Done",
             None,
             true,

@@ -48,6 +48,7 @@ pub fn window_icon() -> IconData {
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Gauge,
     More,
     Down,
     Stop,
@@ -102,6 +103,21 @@ impl Icon {
             );
         };
         match self {
+            Self::Gauge => {
+                path(&[
+                    (-7., 5.),
+                    (-8., 2.),
+                    (-7., -2.),
+                    (-4., -5.),
+                    (0., -6.),
+                    (4., -5.),
+                    (7., -2.),
+                    (8., 2.),
+                    (7., 5.),
+                ]);
+                line(0., 3., 4., -2.);
+                p.circle_filled(pt(0., 3.), 1.6, color);
+            }
             Self::More => {
                 for x in [-5., 0., 5.] {
                     p.circle_filled(pt(x, 0.), 1.45, color);

@@ -234,7 +234,7 @@ fn migrates_v2_copy_preserving_history_and_preferences() {
     assert_eq!(
         c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        3
+        4
     );
     db.queue_edit(&crate::queue::Edit::Add(
         vec![queued(root, 9)].into(),
@@ -327,4 +327,32 @@ fn queued_ids_are_not_duplicated_when_older_history_is_paged() {
     drop(db);
     let db = Database::open(root).unwrap();
     assert_eq!(page(&db).remaining.total, 12);
+}
+#[test]
+fn schema_three_preserves_history_and_limits_survive_only_with_their_file() {
+    use crate::download::bandwidth::Limit;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut db = Database::open(root).unwrap();
+    db.save(&sample(root, 1, Status::Cancelled)).unwrap();
+    drop(db);
+    let c = Connection::open(root.join("ethoria.db")).unwrap();
+    c.execute_batch("DROP TRIGGER remove_speed; DROP TABLE speed_limits; PRAGMA user_version=3;")
+        .unwrap();
+    drop(c);
+    let db = Database::open(root).unwrap();
+    assert!(db.speeds().unwrap().is_empty());
+    db.set_speed(1, Limit::stored(128000)).unwrap();
+    db.set_speed(0, Limit::stored(512000)).unwrap();
+    drop(db);
+    let db = Database::open(root).unwrap();
+    assert_eq!(db.speeds().unwrap().len(), 2);
+    db.delete(1).unwrap();
+    assert_eq!(db.speeds().unwrap(), [(0, Limit::stored(512000))]);
+    drop(db);
+    let c = Connection::open(root.join("ethoria.db")).unwrap();
+    c.execute_batch("PRAGMA ignore_check_constraints=ON; UPDATE speed_limits SET rate=-1;")
+        .unwrap();
+    drop(c);
+    assert!(Database::open(root).unwrap().speeds().unwrap().is_empty());
 }

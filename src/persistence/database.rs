@@ -1,4 +1,4 @@
-use super::{Fault, Preferences, Result, protection};
+use super::{Fault, Limit, Preferences, Result, protection};
 use crate::{
     download::{
         PauseReason, Receipt, Record, Request, Snapshot, Status, filename, progress::Progress,
@@ -62,7 +62,7 @@ fn migrate(c: &mut Connection) -> Result<()> {
     c.busy_timeout(Duration::from_millis(600))?;
     c.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")?;
     let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !(0..=3).contains(&version) {
+    if !(0..=4).contains(&version) {
         return Err(Fault(
             "History requires a newer Ethoria version. Your database was left intact.",
         ));
@@ -112,6 +112,26 @@ fn migrate(c: &mut Connection) -> Result<()> {
             PRAGMA user_version=3;")?;
         tx.commit()?;
     }
+    // Keep policy separate from checkpoints so an older snapshot can never
+    // overwrite a live user edit. Zero identifies the global budget.
+    if version < 4 {
+        let tx = c.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS speed_limits(
+              id INTEGER PRIMARY KEY CHECK(id>=0), rate INTEGER NOT NULL CHECK(rate>0)
+            ) STRICT;
+            CREATE TRIGGER IF NOT EXISTS remove_speed AFTER DELETE ON downloads
+              BEGIN DELETE FROM speed_limits WHERE id=OLD.id; END;
+            PRAGMA user_version=4;",
+        )?;
+        tx.commit()?;
+    }
+    // A speed edit may arrive just before the first Connecting commit.
+    // Discard orphan policies before any such ID can be reused after a crash.
+    c.execute(
+        "DELETE FROM speed_limits WHERE id<>0 AND id NOT IN (SELECT id FROM downloads)",
+        [],
+    )?;
     // Restored waiting rows are loaded once, separately from history pages.
     // Keep their IDs excluded even if an old queued ID completes this session.
     c.execute_batch(
@@ -164,6 +184,27 @@ impl Database {
             prefs.fallback = true;
         }
         Ok((id as u64, prefs))
+    }
+    pub fn speeds(&self) -> Result<Vec<(u64, Limit)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,rate FROM speed_limits WHERE typeof(rate)='integer' AND rate>0 AND id>=0",
+        )?;
+        let values = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)? as u64,
+                    Limit::stored(row.get::<_, i64>(1)? as u64),
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(values)
+    }
+    pub fn set_speed(&self, id: u64, value: Limit) -> Result<()> {
+        match value{
+            Limit::Unlimited=>self.conn.execute("DELETE FROM speed_limits WHERE id=?1",[integer(id)?])?,
+            Limit::Rate(n)=>self.conn.execute("INSERT INTO speed_limits VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET rate=excluded.rate",params![integer(id)?,integer(n.get())?])?,
+        };
+        Ok(())
     }
     pub fn preferences(&self, p: &Preferences) -> Result<()> {
         let blob = protection::protect(&serde_json::to_vec(p).map_err(|_| INVALID)?)?;

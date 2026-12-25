@@ -2,7 +2,7 @@
 
 Ethoria is a native download manager in development for Windows 10 and 11 on x64. It uses Rust 2024 and egui through eframe. The goal is reliable downloads with a responsive interface and low idle resource use.
 
-## Version 0.1.0 · Phase 4B
+## Version 0.1.0 · Phase 4C.1
 
 Ethoria downloads independent HTTP and HTTPS files simultaneously in **Normal** mode. The first launch uses dark theme and Normal mode. Ethoria restores history, the waiting queue, theme, mode, destination and window placement on subsequent launches.
 
@@ -39,6 +39,14 @@ Use **Ctrl+F** to search filenames without regard to case and **Esc** to close s
 Each file uses one sequential transfer. Up to three requests can share a hostname, including redirects and Range requests. Other eligible hosts can pass a busy host without changing waiting order. HTTP 429 responses also impose a shared host cooldown. In multi-file mode a long retry wait can release a slot. Retries must regain capacity before reconnecting. A total of eight live attempts, including sleepers, bounds resources. Completing, cancelling, saving a manual pause or reaching a permanent HTTP failure frees the slot after cleanup and the history update. Exhausted retries or a destination problem can pause the queue. Fix the problem and choose **Resume Queue**. The affected file keeps its own retry or recovery action.
 
 Waiting entries have no download buffer, network request or partial file. Removing one changes the database only. Schema version 3 adds queue order and processing preferences to the existing SQLite database. URLs and destinations stay in the Windows-protected download records. Opening an older database upgrades it in place. Earlier versions of Ethoria cannot read the upgraded schema.
+
+### Speed limits
+
+The speedometer on the toolbar and the global control in Settings share one limit across all downloads. Use a row's menu to limit just that file. **Unlimited** is the default for both. An unrestricted file still shares the global allowance. Changing a limit takes effect during the transfer without reconnecting. For **Custom**, enter a positive decimal with up to three decimal places in KB/s or MB/s. One KB/s is 1,000 bytes per second and one MB/s is 1,000,000. Developer benchmarks labelled MiB/s use 1,048,576 bytes per second.
+
+The meter reports recent speed. The limiter controls sustained response payload including replacement-link verification, excluding protocol overhead. A pending network frame and transport buffers can arrive ahead of the meter. Each budget carries at most 100 ms of unused credit or one byte at very low rates. A short sample can differ from the chosen speed. Eligible readers take turns, without fixed shares.
+
+Schema version 4 stores positive whole bytes per second separately from protected metadata. No saved value means Unlimited. Only confirmed changes are saved. Back up the closed database before upgrading if you need to return to a previous build.
 
 ### Recover an interrupted file
 
@@ -112,6 +120,7 @@ Set the process environment variable `ETHORIA_BENCH_DIR` to an existing scratch 
 | `src/download/recovery_tests.rs` | Isolated process termination, network loss, storage recovery and integrity tests |
 | `src/download/filename.rs`, `storage.rs` | URL and filename validation, exclusive writes and publication |
 | `src/download/range.rs`, `resume_tests.rs` | HTTP validator and range checks, pause and integrity tests |
+| `src/download/bandwidth.rs`, `src/ui/speed.rs` | Shared and per-file speed budgets, presets and custom editor |
 | `src/download/progress.rs`, `tests.rs` | Speed, ETA, formatting and local HTTP integration tests |
 | `src/ui/download_row.rs` | Filtered, scrolling rows and their actions |
 | `src/models/` | Category, extension rules and download modes |
@@ -125,6 +134,6 @@ Set the process environment variable `ETHORIA_BENCH_DIR` to an existing scratch 
 
 ## Planned work
 
-Bandwidth controls, time-based scheduling, browser integration and adaptive Prism segmentation remain future work.
+Weighted bandwidth sharing, time-based scheduling, browser integration and adaptive Prism segmentation remain future work.
 
 No software license has been selected.

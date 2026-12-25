@@ -760,11 +760,11 @@ fn settings_edit_live_preferences_and_close() {
     app.click_text("Settings");
     app.frame(vec![]);
     assert!(app.state.settings);
-    app.click(pos2(802., 331.));
+    app.click(pos2(802., 308.));
     assert_eq!(app.state.library.limit(), 4);
-    app.click(pos2(767., 374.));
+    app.click(pos2(767., 397.));
     assert_eq!(app.state.mode, crate::models::DownloadMode::Prism);
-    app.click(pos2(659., 473.));
+    app.click(pos2(659., 496.));
     assert_eq!(app.state.theme, eframe::egui::Theme::Light);
     app.click_text("Done");
     assert!(!app.state.settings);
@@ -870,7 +870,7 @@ fn long_destination_is_available_in_all_four_tooltips() {
     app.expect_tip(pos2(824., 578.), &full);
     app.click_text("Settings");
     app.frame(vec![]);
-    app.expect_tip(pos2(325., 211.), &full);
+    app.expect_tip(pos2(325., 188.), &full);
     app.click_text("Done");
     app.frame(vec![]);
     app.click(pos2(785., 44.));
@@ -948,4 +948,85 @@ fn queue_tooltip_distinguishes_pause_from_pause_all() {
     app.frame(vec![]);
     app.click_text("Pause Queue");
     app.expect_tip(toggle, "Resume the queue to download waiting files");
+}
+
+#[test]
+fn global_speed_menu_and_settings_are_synchronized() {
+    let mut app = Dashboard::new();
+    for small in [false, true] {
+        app.minimum_size = small;
+        app.frame(vec![]);
+        let caption = if small { "2 MB/s" } else { "Unlimited" };
+        let range = app.text_boxes.iter().find(|(s, _)| s == caption).unwrap().1;
+        let right = app
+            .text_boxes
+            .iter()
+            .find(|(s, _)| s == "+")
+            .unwrap()
+            .1
+            .right();
+        assert!(range.left() > right && range.right() < if small { 635. } else { 935. });
+        if !small {
+            app.click_text("Unlimited");
+            app.frame(vec![]);
+            app.click_text("2 MB/s");
+            assert_eq!(app.state.library.speed_limit(0).bytes(), 2000000);
+        }
+    }
+    app.click_text("Settings");
+    app.frame(vec![]);
+    let labels: Vec<_> = app
+        .text_boxes
+        .iter()
+        .filter(|(s, _)| s == "2 MB/s")
+        .collect();
+    assert_eq!(labels.len(), 2);
+    app.click(labels[1].1.center());
+    app.frame(vec![]);
+    app.click_text("Custom…");
+    app.frame(vec![]);
+    assert!(app.state.speed_editor.is_some());
+    app.click_text("Cancel");
+    app.frame(vec![]);
+    assert!(app.state.settings);
+    assert_eq!(app.state.library.speed_limit(0).bytes(), 2000000);
+}
+#[test]
+fn row_submenu_and_editor_follow_id() {
+    use crate::download::Request;
+    let mut app = Dashboard::new();
+    let dir = tempfile::tempdir().unwrap();
+    app.state
+        .library
+        .enqueue(
+            (1..=2)
+                .map(|i| Request {
+                    url: format!("http://127.0.0.1:1/{i}.zip").parse().unwrap(),
+                    edited: None,
+                    folder: dir.path().into(),
+                })
+                .collect(),
+            false,
+        )
+        .unwrap();
+    app.frame(vec![]);
+    app.click(pos2(1138., 400.));
+    app.frame(vec![]);
+    app.click_text("Speed limit");
+    app.frame(vec![]);
+    app.click_text("Custom…");
+    app.frame(vec![]);
+    assert!(app.state.speed_editor.is_some());
+    assert!(app.state.library.queue_action(2, crate::queue::Action::Top));
+    app.frame(vec![Event::Text("0".into())]);
+    app.frame(vec![]);
+    app.click_text("Apply");
+    assert!(app.state.speed_editor.is_some());
+    app.click(pos2(565., 357.));
+    app.frame(vec![Event::Text(".125".into())]);
+    app.frame(vec![]);
+    app.click_text("Apply");
+    assert_eq!(app.state.library.speed_limit(2).bytes(), 125000);
+    assert_eq!(app.state.library.speed_limit(1).bytes(), 0);
+    assert_eq!(app.state.library.speed_limit(0).bytes(), 0);
 }

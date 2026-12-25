@@ -59,7 +59,6 @@ fn queue_bar(ui: &Ui, bounds: Rect, state: &mut AppState, c: Palette) {
         download::{PauseReason, Status},
         queue::Processing,
     };
-    let lib = &mut state.library;
     let y = bounds.top() + theme::TOOLBAR / 2.;
     let p = ui.painter();
     // Keep the middle of the toolbar clear in narrow windows.
@@ -81,9 +80,18 @@ fn queue_bar(ui: &Ui, bounds: Rect, state: &mut AppState, c: Palette) {
             pos2(label.right() + theme::INSET, y - theme::TOOL / 2.),
             vec2(100., theme::TOOL),
         ),
-        lib,
+        &mut state.library,
         c,
     );
+    let start = label.right() + theme::INSET * 2. + 100.;
+    let width = (bounds.right() - start - 244.).min(158.);
+    super::speed::control(
+        ui,
+        Rect::from_min_size(pos2(start, y - theme::TOOL / 2.), vec2(width, theme::TOOL)),
+        state,
+        c,
+    );
+    let lib = &mut state.library;
     let right = bounds.right();
     let cell = |x| Rect::from_center_size(pos2(right - x, y), vec2(theme::TOOL, theme::TOOL));
     let queue = Rect::from_center_size(pos2(right - 74., y), vec2(148., theme::TOOL));
@@ -234,7 +242,8 @@ fn header(ui: &mut Ui, rect: Rect, state: &mut AppState, colors: Palette) {
         }
     }
     let search_id = Id::unique("search-input");
-    let shortcuts = !state.settings
+    let shortcuts = state.speed_editor.is_none()
+        && !state.settings
         && !eframe::egui::Popup::is_any_open(ui.ctx())
         && state.confirm.is_none()
         && state.replacement.is_none()

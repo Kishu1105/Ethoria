@@ -18,6 +18,7 @@ use eframe::egui::{Align2, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, pos2,
 
 #[derive(Clone)]
 enum Command {
+    Speed(u64, super::speed::Choice),
     Queue(u64, Action),
     Pause(u64),
     RetryNow(u64),
@@ -132,6 +133,7 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
                     colors,
                     &state.library.schedule,
                     state.library.resume_pending(record.id),
+                    state.library.speed_limit(record.id),
                 ) {
                     command = Some(action)
                 }
@@ -150,6 +152,7 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
         return;
     }
     match command {
+        Some(Command::Speed(id, choice)) => super::speed::choose(state, id, choice),
         Some(Command::Again(id)) => {
             if let Some(r) = records.iter().find(|r| r.id == id) {
                 let known = r.current.status != Status::Locked;
@@ -245,6 +248,7 @@ fn row(
     c: Palette,
     schedule: &Scheduler,
     pending: bool,
+    limit: crate::download::bandwidth::Limit,
 ) -> Option<Command> {
     use eframe::egui::{Id, Popup};
     let id = record.id;
@@ -255,7 +259,23 @@ fn row(
     let y = rect.top();
     let x = rect.right();
     let center = rect.center().y;
-    let left = rect.left() + 48.;
+    let mut left = rect.left() + 48.;
+    let configurable = matches!(
+        status,
+        Status::Queued
+            | Status::Downloading
+            | Status::Connecting
+            | Status::Resuming
+            | Status::Verifying
+            | Status::Waiting(..)
+            | Status::Paused(_)
+            | Status::Failed(_)
+            | Status::Cancelled
+    );
+    let limited = configurable && limit.bytes() != 0;
+    if limited {
+        left += 22.;
+    }
     let cell = |column: f32| {
         Rect::from_center_size(
             pos2(x - 20. - column * 36., center),
@@ -290,6 +310,16 @@ fn row(
         c.secondary,
         theme::FILE_ICON / 17.,
     );
+    if limited {
+        let marker = pos2(left - 14., y + 19.);
+        Icon::Gauge.paint(p, marker, c.secondary);
+        ui.interact(
+            Rect::from_center_size(marker, vec2(20., 22.)),
+            ui.scope_id().with("file-limit"),
+            Sense::hover(),
+        )
+        .on_hover_text(format!("Individual speed limit · {}", limit.label()));
+    }
     let more = components::tool(ui, cell(0.), "More download actions", Icon::More, true, c);
     let mut command = None;
     let wait = s.server_wait();
@@ -499,6 +529,15 @@ fn row(
     }
     let actions = |ui: &mut Ui| {
         let mut selected = None;
+        if configurable
+            && let Some(choice) = ui
+                .menu_button("Speed limit", |ui| super::speed::presets(ui, limit))
+                .inner
+                .flatten()
+        {
+            ui.close();
+            return Some(Command::Speed(id, choice));
+        }
         if let Some(pos) = queue {
             for (name, op, enabled) in [
                 ("Start Next", Action::Next, true),
@@ -632,7 +671,8 @@ fn mixed_rows_keep_metadata_inside_minimum_width() {
                     &r,
                     Palette::new(Theme::Dark),
                     &state.library.schedule,
-                    false
+                    false,
+                    crate::download::bandwidth::Limit::Unlimited
                 )
                 .is_none()
             );

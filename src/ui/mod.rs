@@ -5,6 +5,7 @@ mod download_row;
 mod icons;
 mod settings;
 mod sidebar;
+pub mod speed;
 #[cfg(test)]
 mod tests;
 pub mod theme;
@@ -44,6 +45,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState, waveform: &mut Waveform) {
         dialog::replacement(ui.ctx(), state, colors);
     } else if let Some(action) = state.confirm {
         dialog::confirm(ui.ctx(), state, colors, action);
+    } else if state.speed_editor.is_some() {
+        speed::editor(ui.ctx(), state, colors);
     } else if state.settings {
         settings::show(ui.ctx(), state, colors);
     } else if state.draft.is_some() {

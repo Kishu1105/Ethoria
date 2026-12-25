@@ -46,7 +46,7 @@ fn until(mut check: impl FnMut() -> bool) {
         thread::sleep(Duration::from_millis(3));
     }
 }
-fn wait(lib: &mut Library, check: impl Fn(&Library) -> bool) {
+fn wait(lib: &mut Library, mut check: impl FnMut(&Library) -> bool) {
     until(|| {
         lib.poll();
         if let Some(j) = lib.journal.as_ref() {

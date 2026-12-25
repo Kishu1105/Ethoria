@@ -48,6 +48,8 @@ pub fn window_icon() -> IconData {
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    High,
+    Low,
     Gauge,
     More,
     Down,
@@ -103,6 +105,11 @@ impl Icon {
             );
         };
         match self {
+            Self::High | Self::Low => {
+                let dir = if matches!(self, Self::High) { -1. } else { 1. };
+                line(0., -6. * dir, 0., 6. * dir);
+                path(&[(-5., dir), (0., 6. * dir), (5., dir)]);
+            }
             Self::Gauge => {
                 path(&[
                     (-7., 5.),

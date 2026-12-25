@@ -4,7 +4,10 @@ use super::{
     icons::Icon,
     theme::{self, Palette},
 };
-use crate::{app::AppState, download::bandwidth::Limit};
+use crate::{
+    app::AppState,
+    download::{allocation::Priority, bandwidth::Limit},
+};
 use eframe::egui::{self, Align2, Id, Popup, Rect, Sense, Ui, vec2};
 
 pub struct Editor {
@@ -43,16 +46,61 @@ pub fn choose(state: &mut AppState, id: u64, choice: Choice) {
     }
 }
 
+// Keep egui's focus, event and popup handling. Draw just the directional
+// marker, using the measured popup position whenever the menu is open.
+pub fn submenu<T>(
+    ui: &mut Ui,
+    label: &'static str,
+    content: impl FnOnce(&mut Ui) -> Option<T>,
+) -> Option<T> {
+    let button = egui::Button::new(label)
+        .right_text("    ")
+        .min_size(vec2(186., 30.))
+        .frame(false);
+    let (anchor, popup) =
+        egui::containers::menu::SubMenuButton::from_button(button).ui(ui, content);
+    let left = popup.as_ref().map_or_else(
+        || ui.ctx().content_rect().right() - anchor.rect.right() < 184.,
+        |menu| menu.response.rect.center().x < anchor.rect.center().x,
+    );
+    let sign = if left { -1. } else { 1. };
+    let at = anchor.rect.right_center() - vec2(12., 0.);
+    let stroke = egui::Stroke::new(1.35, ui.visuals().text_color());
+    for dy in [-4., 4.] {
+        ui.painter().line_segment(
+            [at + vec2(-2. * sign, dy), at + vec2(2. * sign, 0.)],
+            stroke,
+        );
+    }
+    popup.and_then(|p| p.inner)
+}
+pub fn priorities(ui: &mut Ui, current: Priority) -> Option<Priority> {
+    let mut selected = None;
+    for (priority, label) in [
+        (Priority::High, "High"),
+        (Priority::Normal, "Normal"),
+        (Priority::Low, "Low"),
+    ] {
+        if entry(ui,label,priority==current)
+            .on_hover_text("Priority shares bandwidth when a global speed limit is enabled. Queue order stays the same.")
+            .clicked(){
+            selected=Some(priority);
+            ui.close();
+        }
+    }
+    selected
+}
+
 pub fn presets(ui: &mut Ui, current: Limit) -> Option<Choice> {
     let mut choice = None;
     for n in Limit::PRESETS {
         let limit = Limit::stored(n);
-        if entry(ui, &limit.label(), current == limit) {
+        if entry(ui, &limit.label(), current == limit).clicked() {
             choice = Some(Choice::Set(limit));
         }
     }
     ui.separator();
-    if entry(ui, "Custom…", !Limit::PRESETS.contains(&current.bytes())) {
+    if entry(ui, "Custom…", !Limit::PRESETS.contains(&current.bytes())).clicked() {
         choice = Some(Choice::Custom);
     }
     if choice.is_some() {
@@ -60,7 +108,7 @@ pub fn presets(ui: &mut Ui, current: Limit) -> Option<Choice> {
     }
     choice
 }
-fn entry(ui: &mut Ui, label: &str, selected: bool) -> bool {
+fn entry(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     let button = egui::Button::new(egui::RichText::new(label).font(theme::SMALL)).frame(false);
     let response = ui.add_sized(vec2(160., 26.), button);
     if selected {
@@ -70,14 +118,15 @@ fn entry(ui: &mut Ui, label: &str, selected: bool) -> bool {
             ui.visuals().text_color(),
         );
     }
-    response.clicked()
+    response
 }
 
 pub fn control(ui: &Ui, area: Rect, state: &mut AppState, c: Palette) {
     let current = state.library.speed_limit(0);
     let label = current.label();
-    let r = components::button(ui, area, "Global speed limit", c)
-        .on_hover_text(format!("Global speed limit · {label}"));
+    let r = components::button(ui, area, "Global speed limit", c).on_hover_text(format!(
+        "Global speed limit · {label}\nPriority applies when a global speed limit is enabled."
+    ));
     let p = ui.painter();
     p.rect_filled(
         area,
@@ -99,6 +148,12 @@ pub fn editor(ctx: &egui::Context, state: &mut AppState, c: Palette) {
     let Some(edit) = &mut state.speed_editor else {
         return;
     };
+    let target = state
+        .library
+        .records()
+        .iter()
+        .find(|r| r.id == edit.id)
+        .map(|r| r.current.name.as_str());
     let mut apply = None;
     let response = dialog::modal("speed-editor", c).show(ctx, |ui| {
         let (area, _) = ui.allocate_exact_size(vec2(364., 184.), Sense::hover());
@@ -115,6 +170,17 @@ pub fn editor(ctx: &egui::Context, state: &mut AppState, c: Palette) {
             theme::strong(theme::TITLE),
             c.text,
         );
+        if edit.id != 0 {
+            let name = target.unwrap_or("Download unavailable");
+            components::clipped(
+                ui,
+                Rect::from_min_size(at(0., 25.), vec2(364., 21.)),
+                name,
+                theme::SMALL,
+                c.secondary,
+                name,
+            );
+        }
         let id = Id::unique("custom-speed");
         let typing = ui.memory(|m| m.has_focus(id));
         components::field(

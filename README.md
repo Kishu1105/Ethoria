@@ -2,7 +2,7 @@
 
 Ethoria is a native download manager in development for Windows 10 and 11 on x64. It uses Rust 2024 and egui through eframe. The goal is reliable downloads with a responsive interface and low idle resource use.
 
-## Version 0.1.0 · Phase 4C.1
+## Version 0.1.0 · Phase 4C.2
 
 Ethoria downloads independent HTTP and HTTPS files simultaneously in **Normal** mode. The first launch uses dark theme and Normal mode. Ethoria restores history, the waiting queue, theme, mode, destination and window placement on subsequent launches.
 
@@ -44,9 +44,17 @@ Waiting entries have no download buffer, network request or partial file. Removi
 
 The speedometer on the toolbar and the global control in Settings share one limit across all downloads. Use a row's menu to limit just that file. **Unlimited** is the default for both. An unrestricted file still shares the global allowance. Changing a limit takes effect during the transfer without reconnecting. For **Custom**, enter a positive decimal with up to three decimal places in KB/s or MB/s. One KB/s is 1,000 bytes per second and one MB/s is 1,000,000. Developer benchmarks labelled MiB/s use 1,048,576 bytes per second.
 
-The meter reports recent speed. The limiter controls sustained response payload including replacement-link verification, excluding protocol overhead. A pending network frame and transport buffers can arrive ahead of the meter. Each budget carries at most 100 ms of unused credit or one byte at very low rates. A short sample can differ from the chosen speed. Eligible readers take turns, without fixed shares.
+The meter reports recent speed. The limiter controls sustained response payload including replacement-link verification, excluding protocol overhead. A pending network frame and transport buffers can arrive ahead of the meter. Each budget carries at most 100 ms of unused credit or one whole byte plus a fractional timer correction at very low rates. A short sample can differ from the chosen speed. Eligible files share available bandwidth according to their priorities.
 
 Schema version 4 stores positive whole bytes per second separately from protected metadata. No saved value means Unlimited. Only confirmed changes are saved. Back up the closed database before upgrading if you need to return to a previous build.
+
+### Download priorities
+
+Open the three-dot menu or right-click a download and choose **Priority**. High (↑), Normal and Low (↓) have weights of 4, 2 and 1. Normal is the default and has no indicator. Priority affects bandwidth only when you set a global speed limit. With Unlimited selected, individual caps still apply. You can change a priority while a file is running, queued, paused or waiting for a retry. Priority never changes the queue order, starts a file or raises a host limit.
+
+With a 14 MB/s budget and three busy files set to High, Normal and Low, expect about 8, 4 and 2 MB/s. If High can use only 2 MB/s, the other two can share the remaining 12 MB/s at about 8 and 4 MB/s. Actual rates also depend on server speed and storage. The limiter charges each file for the bytes it receives, adjusted by weight. A file waiting on its server makes room for others, and returning files can only catch up by a bounded amount.
+
+Schema 5 adds a table for High and Low overrides. The upgrade preserves speed limits and protected history. Missing or unknown priorities use Normal. Temporary scheduling counters stay in memory. Reopening Ethoria keeps the saved choices and waits for your instruction before resuming.
 
 ### Recover an interrupted file
 
@@ -102,6 +110,8 @@ cargo test
 
 Set the process environment variable `ETHORIA_BENCH_DIR` to an existing scratch directory to relocate the large transfer tests. By default they use the system temporary directory. Separate 100 MiB tests cover repeated pauses, connection loss with server delays and two forced terminations of isolated child test processes. They compare every byte after recovery. These tests do not simulate a physical loss of power. The automated tests use temporary folders, local Rust HTTP servers on loopback and headless egui input. They need no public internet connection once dependencies are cached. For a separate HTTPS smoke test, download a small trusted file into an empty test folder and compare its SHA-256 hash with an independently obtained copy using PowerShell's `Get-FileHash`.
 
+For an optional local bandwidth benchmark, set `ETHORIA_WEIGHT_PROFILE` in the current process to one or more letters from A through K, then run `cargo test --release --locked --offline weighted_profile -- --nocapture`. Use an empty scratch directory with at least 3 GiB free for the full suite. It compares all files over the same interval and checks their contents after completion. The GRANTS lines measure actual limited payload at the shared bucket. WINDOW uses the latest sampled progress, including for the unrestricted case.
+
 ## Project structure
 
 | Path | Purpose |
@@ -120,6 +130,7 @@ Set the process environment variable `ETHORIA_BENCH_DIR` to an existing scratch 
 | `src/download/recovery_tests.rs` | Isolated process termination, network loss, storage recovery and integrity tests |
 | `src/download/filename.rs`, `storage.rs` | URL and filename validation, exclusive writes and publication |
 | `src/download/range.rs`, `resume_tests.rs` | HTTP validator and range checks, pause and integrity tests |
+| `src/download/allocation.rs`, `src/queue/priority_profile.rs` | Weighted byte accounting for active files and controlled loopback benchmarks |
 | `src/download/bandwidth.rs`, `src/ui/speed.rs` | Shared and per-file speed budgets, presets and custom editor |
 | `src/download/progress.rs`, `tests.rs` | Speed, ETA, formatting and local HTTP integration tests |
 | `src/ui/download_row.rs` | Filtered, scrolling rows and their actions |
@@ -134,6 +145,6 @@ Set the process environment variable `ETHORIA_BENCH_DIR` to an existing scratch 
 
 ## Planned work
 
-Weighted bandwidth sharing, time-based scheduling, browser integration and adaptive Prism segmentation remain future work.
+Time-based scheduling, browser integration and adaptive Prism segmentation remain future work.
 
 No software license has been selected.

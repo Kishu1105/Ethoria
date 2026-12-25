@@ -23,6 +23,7 @@ impl Job {
         if let Some(writer) = &self.writer {
             writer
                 .save(Record {
+                    priority: self.flow.priority(),
                     id: self.id,
                     request: self.request.clone(),
                     current: s.clone(),

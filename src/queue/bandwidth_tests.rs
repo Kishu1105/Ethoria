@@ -1,4 +1,5 @@
 use super::*;
+use crate::download::allocation::Priority;
 use crate::download::bandwidth::Limit;
 
 fn limit(lib: &mut Library, id: u64, n: u64) {
@@ -138,6 +139,9 @@ fn live_changes_without_reconnect() {
     for (global, local) in [(512000, 0), (2000000, 0), (5000000, 256000), (0, 1)] {
         limit(&mut lib, 0, global);
         limit(&mut lib, 1, local);
+        for p in [Priority::High, Priority::Low, Priority::Normal] {
+            assert!(lib.set_priority(1, p));
+        }
         let time = Instant::now();
         wait(&mut lib, |_| time.elapsed() >= Duration::from_millis(1200));
         let progress = row(&lib, 1).current.progress;
@@ -169,6 +173,8 @@ fn low_limit_pause_exit_reopen_resume_and_cancel() {
         .unwrap();
     limit(&mut lib, 0, 128000);
     limit(&mut lib, 1, 1024);
+    assert!(lib.set_priority(1, Priority::High));
+    assert!(lib.set_priority(2, Priority::Low));
     limit(&mut lib, 2, 1);
     saved(&mut lib);
     assert!(lib.run_queue());
@@ -190,9 +196,14 @@ fn low_limit_pause_exit_reopen_resume_and_cancel() {
     assert_eq!(lib.speed_limit(0).bytes(), 128000);
     assert_eq!(lib.speed_limit(1).bytes(), 1);
     assert_eq!(lib.speed_limit(2).bytes(), 1);
+    assert_eq!(row(&lib, 1).priority, Priority::High);
+    assert_eq!(row(&lib, 2).priority, Priority::Low);
+    assert!(lib.set_priority(1, Priority::Low));
+    saved(&mut lib);
     assert!(lib.request_resume(1));
     let (_, from, mut socket) = take(&srv, || lib.poll());
     assert_eq!(from, offset);
+    assert_eq!(row(&lib, 1).priority, Priority::Low);
     head(&mut socket, offset, BLOCK);
     payload(&mut socket, 1, offset, BLOCK);
     wait(&mut lib, |l| {
@@ -234,14 +245,77 @@ fn reconnect_keeps_the_individual_limit() {
     wait(&mut lib, |l| {
         matches!(row(l, 1).current.status, Status::Waiting(..))
     });
+    assert!(lib.set_priority(1, Priority::High));
     lib.retry_now_id(1);
     let (_, from, mut s) = take(&srv, || lib.poll());
     assert_eq!(from, BLOCK);
+    assert_eq!(row(&lib, 1).priority, Priority::High);
     assert_eq!(lib.speed_limit(1).bytes(), 256000);
     head(&mut s, from, 3 * BLOCK);
     payload(&mut s, 1, from, 3 * BLOCK);
     drop(s);
     settle(&mut lib);
     verify(&root.join("1.zip"), 1, 3);
+    close(lib, root);
+}
+
+#[test]
+fn priority_changes_preserve_queue_order_and_have_no_network_side_effects() {
+    use Priority::*;
+    let dir = scratch();
+    let root = dir.path();
+    let mut lib = fresh(root);
+    let srv = listener();
+    lib.enqueue(requests(root, srv.local_addr().unwrap().port(), 5), false)
+        .unwrap();
+    saved(&mut lib);
+    assert_eq!(lib.limit(), 3);
+    assert!(lib.records().iter().all(|r| r.priority == Normal));
+    assert!(lib.set_priority(4, High));
+    assert!(lib.set_priority(1, Low));
+    for _ in 0..40 {
+        for p in [High, Low, Normal] {
+            assert!(lib.set_priority(2, p));
+        }
+    }
+    assert!(!lib.set_priority(99, High));
+    saved(&mut lib);
+    assert_eq!(lib.schedule.ids, [1, 2, 3, 4, 5]);
+    assert_eq!(lib.limit(), 3);
+    assert!(!lib.active());
+    silent(&srv);
+    close(lib, root);
+    let mut lib = fresh(root);
+    assert_eq!(row(&lib, 1).priority, Low);
+    assert_eq!(row(&lib, 2).priority, Normal);
+    assert_eq!(row(&lib, 4).priority, High);
+    assert_eq!(lib.schedule.ids, [1, 2, 3, 4, 5]);
+    silent(&srv);
+    assert!(lib.queue_action(4, Action::Remove));
+    saved(&mut lib);
+    assert!(!lib.set_priority(4, Low));
+    assert_eq!(lib.schedule.ids, [1, 2, 3, 5]);
+    lib.set_limit(8);
+    assert!(lib.run_queue());
+    let mut connections = collect(&mut lib, &srv, 3);
+    assert_eq!(connections.keys().copied().collect::<Vec<_>>(), [1, 2, 3]);
+    assert!(lib.set_priority(5, High));
+    saved(&mut lib);
+    silent(&srv);
+    assert_eq!(lib.schedule.ids, [5]);
+    for (id, s) in &mut connections {
+        head(s, 0, BLOCK);
+        payload(s, *id, 0, BLOCK);
+    }
+    let (id, _, mut s) = take(&srv, || lib.poll());
+    assert_eq!(id, 5);
+    head(&mut s, 0, BLOCK);
+    payload(&mut s, id, 0, BLOCK);
+    settle(&mut lib);
+    for r in lib.records() {
+        assert_eq!(r.current.status, Status::Completed);
+        verify(&root.join(&r.current.name), r.id as usize, 1);
+    }
+    silent(&srv);
     close(lib, root);
 }

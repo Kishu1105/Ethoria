@@ -63,6 +63,7 @@ impl Library {
             current.persistent = self.journal.is_some();
             self.schedule.append(self.next_id);
             batch.push(Record {
+                priority: Default::default(),
                 id: self.next_id,
                 current,
                 request,

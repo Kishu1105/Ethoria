@@ -8,6 +8,7 @@ use crate::{
     app::{AppState, Confirm},
     download::{
         PauseReason, Record, Status,
+        allocation::Priority,
         progress::{size, time},
     },
     folders,
@@ -18,6 +19,7 @@ use eframe::egui::{Align2, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, pos2,
 
 #[derive(Clone)]
 enum Command {
+    Priority(u64, Priority),
     Speed(u64, super::speed::Choice),
     Queue(u64, Action),
     Pause(u64),
@@ -152,6 +154,11 @@ pub fn list(ui: &mut Ui, bounds: Rect, state: &mut AppState, colors: Palette) {
         return;
     }
     match command {
+        Some(Command::Priority(id, priority)) => {
+            if !state.library.set_priority(id, priority) {
+                state.folder_error = Some("Download changed or history is busy. Try again.");
+            }
+        }
         Some(Command::Speed(id, choice)) => super::speed::choose(state, id, choice),
         Some(Command::Again(id)) => {
             if let Some(r) = records.iter().find(|r| r.id == id) {
@@ -260,22 +267,7 @@ fn row(
     let x = rect.right();
     let center = rect.center().y;
     let mut left = rect.left() + 48.;
-    let configurable = matches!(
-        status,
-        Status::Queued
-            | Status::Downloading
-            | Status::Connecting
-            | Status::Resuming
-            | Status::Verifying
-            | Status::Waiting(..)
-            | Status::Paused(_)
-            | Status::Failed(_)
-            | Status::Cancelled
-    );
-    let limited = configurable && limit.bytes() != 0;
-    if limited {
-        left += 22.;
-    }
+    let configurable = status.configurable();
     let cell = |column: f32| {
         Rect::from_center_size(
             pos2(x - 20. - column * 36., center),
@@ -310,15 +302,41 @@ fn row(
         c.secondary,
         theme::FILE_ICON / 17.,
     );
-    if limited {
-        let marker = pos2(left - 14., y + 19.);
-        Icon::Gauge.paint(p, marker, c.secondary);
-        ui.interact(
-            Rect::from_center_size(marker, vec2(20., 22.)),
-            ui.scope_id().with("file-limit"),
+    let mut indicator = |icon: Icon, key: &str, label: &str| {
+        let center = pos2(left + 8., y + 19.);
+        icon.paint(p, center, c.secondary);
+        let response = ui.interact(
+            Rect::from_center_size(center, vec2(20., 22.)),
+            ui.scope_id().with(key),
             Sense::hover(),
-        )
-        .on_hover_text(format!("Individual speed limit · {}", limit.label()));
+        );
+        response.widget_info(|| {
+            eframe::egui::WidgetInfo::labeled(eframe::egui::Role::Label, true, label)
+        });
+        response.on_hover_text(label);
+        left += 22.;
+    };
+    if configurable {
+        match record.priority {
+            Priority::High => indicator(
+                Icon::High,
+                "priority",
+                "High priority · Shares bandwidth when a global speed limit is enabled.",
+            ),
+            Priority::Low => indicator(
+                Icon::Low,
+                "priority",
+                "Low priority · Shares bandwidth when a global speed limit is enabled.",
+            ),
+            Priority::Normal => {}
+        }
+        if limit.bytes() != 0 {
+            indicator(
+                Icon::Gauge,
+                "file-limit",
+                &format!("Individual speed limit · {}", limit.label()),
+            );
+        }
     }
     let more = components::tool(ui, cell(0.), "More download actions", Icon::More, true, c);
     let mut command = None;
@@ -529,14 +547,19 @@ fn row(
     }
     let actions = |ui: &mut Ui| {
         let mut selected = None;
-        if configurable
-            && let Some(choice) = ui
-                .menu_button("Speed limit", |ui| super::speed::presets(ui, limit))
-                .inner
-                .flatten()
-        {
-            ui.close();
-            return Some(Command::Speed(id, choice));
+        if configurable {
+            if let Some(choice) =
+                super::speed::submenu(ui, "Speed limit", |ui| super::speed::presets(ui, limit))
+            {
+                ui.close();
+                return Some(Command::Speed(id, choice));
+            }
+            if let Some(priority) = super::speed::submenu(ui, "Priority", |ui| {
+                super::speed::priorities(ui, record.priority)
+            }) {
+                ui.close();
+                return Some(Command::Priority(id, priority));
+            }
         }
         if let Some(pos) = queue {
             for (name, op, enabled) in [

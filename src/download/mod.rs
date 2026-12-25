@@ -1,3 +1,4 @@
+pub mod allocation;
 pub mod bandwidth;
 mod client;
 mod engine;
@@ -97,6 +98,20 @@ pub enum Status {
     Failed(&'static str),
 }
 impl Status {
+    pub fn configurable(self) -> bool {
+        matches!(
+            self,
+            Self::Queued
+                | Self::Downloading
+                | Self::Connecting
+                | Self::Resuming
+                | Self::Verifying
+                | Self::Waiting(..)
+                | Self::Paused(_)
+                | Self::Failed(_)
+                | Self::Cancelled
+        )
+    }
     pub fn active(self) -> bool {
         matches!(
             self,
@@ -154,6 +169,7 @@ impl Snapshot {
 
 #[derive(Clone)]
 pub struct Record {
+    pub priority: allocation::Priority,
     pub id: u64,
     pub request: Request,
     pub current: Snapshot,
@@ -388,6 +404,7 @@ impl Library {
         }
         self.next_id += 1;
         let record = Record {
+            priority: Default::default(),
             id: self.next_id,
             current: Snapshot::new(&request),
             request,

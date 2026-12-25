@@ -1030,3 +1030,82 @@ fn row_submenu_and_editor_follow_id() {
     assert_eq!(app.state.library.speed_limit(1).bytes(), 0);
     assert_eq!(app.state.library.speed_limit(0).bytes(), 0);
 }
+
+#[test]
+fn priority_targets_the_selected_row_and_markers_fit_both_themes() {
+    use crate::download::{
+        Request,
+        allocation::Priority::{High, Low, Normal},
+        bandwidth::Limit,
+    };
+    let mut app = Dashboard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let name = format!("{}archive.zip", "Documentation-".repeat(9));
+    app.state
+        .library
+        .enqueue(
+            (1..=2)
+                .map(|i| Request {
+                    url: format!("http://127.0.0.1:1/{i}.zip?private=hidden")
+                        .parse()
+                        .unwrap(),
+                    edited: (i == 2).then(|| name.clone()),
+                    folder: dir.path().into(),
+                })
+                .collect(),
+            false,
+        )
+        .unwrap();
+    app.frame(vec![]);
+    app.click(pos2(1138., 400.));
+    app.frame(vec![]);
+    app.click_text("Priority");
+    app.frame(vec![]);
+    app.click_text("High");
+    app.frame(vec![]);
+    assert_eq!(app.state.library.records()[1].priority, High);
+    assert_eq!(app.state.library.records()[0].priority, Normal);
+    assert!(app.state.library.set_speed_limit(2, Limit::stored(512000)));
+    app.click(pos2(1138., 400.));
+    app.frame(vec![]);
+    app.click_text("Speed limit");
+    app.frame(vec![]);
+    app.click_text("Custom…");
+    app.frame(vec![]);
+    assert!(app.labels.contains(&name));
+    assert!(!app.labels.iter().any(|s| s.contains("private=")));
+    app.click_text("Cancel");
+    app.frame(vec![]);
+    assert!(app.state.library.queue_action(2, crate::queue::Action::Top));
+    app.minimum_size = true;
+    for (theme, p, tip) in [
+        (
+            eframe::egui::Theme::Dark,
+            High,
+            "High priority · Shares bandwidth when a global speed limit is enabled.",
+        ),
+        (
+            eframe::egui::Theme::Light,
+            Low,
+            "Low priority · Shares bandwidth when a global speed limit is enabled.",
+        ),
+    ] {
+        app.state.theme = theme;
+        assert!(app.state.library.set_priority(2, p));
+        app.frame(vec![]);
+        let rect = app.text_boxes.iter().find(|(s, _)| s == &name).unwrap().1;
+        assert!(rect.left() >= 338. && rect.right() < 815.);
+        app.expect_tip(pos2(303., rect.center().y), tip);
+        app.expect_tip(
+            pos2(325., rect.center().y),
+            "Individual speed limit · 512 KB/s",
+        );
+        let full = format!("{}\nNormal mode", dir.path().join(&name).display());
+        app.expect_tip(rect.center(), &full);
+    }
+    assert!(app.state.library.set_priority(2, Normal));
+    app.frame(vec![]);
+    let rect = app.text_boxes.iter().find(|(s, _)| s == &name).unwrap().1;
+    assert!(rect.left() < 338.);
+    assert_eq!(app.state.library.speed_limit(2).bytes(), 512000);
+}

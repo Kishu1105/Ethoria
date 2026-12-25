@@ -1,8 +1,11 @@
 //! Payload accounting. A reader holds at most one Reqwest frame and asks for
 //! credit only for bytes actually present. No permits survive an await.
-use super::{Change, Library, Status};
+use super::{
+    Change, Library, Status,
+    allocation::{Allocation, Priority},
+};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -114,11 +117,23 @@ impl Bucket {
         let elapsed = now
             .saturating_duration_since(self.last)
             .as_nanos()
-            .min(SCALE);
+            .min(2 * SCALE);
         self.last = now;
-        self.credit = (self.credit + elapsed * u128::from(self.rate))
-            .min((u128::from(self.rate) * SCALE / 10).max(SCALE));
-        (self.credit / SCALE) as usize
+        // At single-byte rates, allow a fractional carry for up to 31.25 ms
+        // of late wakeup. Still never make two whole bytes available below
+        // 20 B/s. Without carry, every late wake permanently loses time.
+        let per_second = u128::from(self.rate) * SCALE;
+        let capacity = (per_second / 10).max(SCALE + per_second / 32);
+        self.credit = (self.credit + elapsed * u128::from(self.rate)).min(capacity);
+        // At high rates even a single poll can replenish several bytes.
+        // Batch tiny refills instead of spinning on immediately-ready reads.
+        // This threshold is for bucket credit only, never the frame length.
+        let whole = (self.credit / SCALE) as usize;
+        if whole < (self.rate / 2000).min(8192) as usize {
+            0
+        } else {
+            whole
+        }
     }
     fn delay(&self) -> Duration {
         // Batch timer wakes, preserving fractional credit and timer overshoot.
@@ -133,7 +148,9 @@ impl Bucket {
 struct Gate {
     global: Option<Bucket>,
     files: HashMap<u64, Bucket>,
-    ready: VecDeque<Arc<Notify>>,
+    allocation: Allocation,
+    #[cfg(test)]
+    totals: HashMap<u64, (u64, u64)>,
 }
 enum Step {
     Grant(usize),
@@ -141,44 +158,34 @@ enum Step {
     Wait,
 }
 impl Gate {
-    fn leave(&mut self, who: &Arc<Notify>) {
-        if let Some(i) = self.ready.iter().position(|p| Arc::ptr_eq(p, who)) {
-            self.ready.remove(i);
-            if i == 0
-                && let Some(next) = self.ready.front()
-            {
-                next.notify_one();
-            }
-        }
-    }
     fn request(&mut self, id: u64, who: &Arc<Notify>, max: usize, now: Instant) -> Step {
         let mut n = max;
         if let Some(file) = self.files.get_mut(&id) {
             n = n.min(file.available(now));
             if n == 0 {
                 let delay = file.delay();
-                self.leave(who);
+                self.allocation.leave(who);
                 return Step::Sleep(delay);
             }
         }
         if let Some(global) = self.global.as_mut() {
-            if !self.ready.iter().any(|p| Arc::ptr_eq(p, who)) {
-                self.ready.push_back(who.clone());
-            }
-            if !Arc::ptr_eq(&self.ready[0], who) {
+            if !self.allocation.eligible(id, who, global.rate) {
                 return Step::Wait;
             }
             let available = global.available(now);
             if available == 0 {
                 return Step::Sleep(global.delay());
             }
-            // Rotate after each grant. Only the head sets a shared-rate timer.
-            let share = available
-                .div_ceil(self.ready.len())
-                .max((global.rate / 1000) as usize);
-            n = n.min(available).min(share);
+            n = self
+                .allocation
+                .grant(id, who, global.rate, n.min(available));
             global.credit -= n as u128 * SCALE;
-            self.leave(who);
+            #[cfg(test)]
+            {
+                let counts = self.totals.entry(id).or_default();
+                counts.0 += n as u64;
+                counts.1 += 1;
+            }
         }
         if let Some(file) = self.files.get_mut(&id) {
             file.credit -= n as u128 * SCALE;
@@ -221,9 +228,7 @@ impl Bandwidth {
         if id == 0 {
             self.pool.global.store(entry.is_some(), Ordering::Release);
             g.global = entry;
-            if g.global.is_none() {
-                g.ready.clear()
-            }
+            g.allocation.reset();
         } else {
             let flag = self.flags.entry(id).or_default();
             flag.store(entry.is_some(), Ordering::Release);
@@ -236,7 +241,22 @@ impl Bandwidth {
         drop(g);
         self.pool.changed.notify_waiters();
     }
-    pub fn flow(&mut self, id: u64) -> Flow {
+    fn change_priority(&self, id: u64, priority: Priority) {
+        self.pool
+            .gate
+            .lock()
+            .unwrap()
+            .allocation
+            .change(id, priority);
+        self.pool.changed.notify_waiters();
+    }
+    pub fn flow(&mut self, id: u64, priority: Priority) -> Flow {
+        self.pool
+            .gate
+            .lock()
+            .unwrap()
+            .allocation
+            .register(id, priority);
         self.flags
             .retain(|_, v| Arc::strong_count(v) > 1 || v.load(Ordering::Relaxed));
         Flow {
@@ -277,17 +297,63 @@ impl Flow {
             }
         }
     }
+    pub fn priority(&self) -> Priority {
+        self.pool.gate.lock().unwrap().allocation.priority(self.id)
+    }
     pub fn release(&self) {
-        self.pool.gate.lock().unwrap().leave(&self.turn);
+        self.pool
+            .gate
+            .lock()
+            .unwrap()
+            .allocation
+            .suspend(self.id, &self.turn);
     }
 }
 impl Drop for Flow {
     fn drop(&mut self) {
-        self.release()
+        self.pool
+            .gate
+            .lock()
+            .unwrap()
+            .allocation
+            .unregister(self.id, &self.turn);
     }
 }
 
 impl Library {
+    #[cfg(test)]
+    pub fn rate_totals(&self) -> (Instant, Vec<(u64, u64)>) {
+        let g = self.engine.bandwidth.pool.gate.lock().unwrap();
+        (
+            Instant::now(),
+            (1..=self.records.len() as u64)
+                .map(|id| g.totals.get(&id).copied().unwrap_or_default())
+                .collect(),
+        )
+    }
+    pub fn set_priority(&mut self, id: u64, priority: Priority) -> bool {
+        let Some(record) = self
+            .records
+            .iter_mut()
+            .find(|r| r.id == id && r.current.status.configurable())
+        else {
+            return false;
+        };
+        if record.priority == priority {
+            return true;
+        }
+        if let Some(j) = &mut self.journal {
+            if !j.accepting_edits() {
+                return false;
+            }
+            j.push(Change::Priority(id, priority));
+        }
+        record.priority = priority;
+        if record.current.status.active() {
+            self.engine.bandwidth.change_priority(id, priority);
+        }
+        true
+    }
     // ID zero is reserved for the shared budget. Download IDs start at one.
     pub fn speed_limit(&self, id: u64) -> Limit {
         self.engine.bandwidth.get(id)
@@ -367,6 +433,8 @@ mod tests {
             global: Some(Bucket::new(1000, t)),
             ..Default::default()
         };
+        g.allocation.register(1, Priority::Normal);
+        g.allocation.register(2, Priority::Normal);
         let a = Arc::default();
         g.files.insert(1, Bucket::new(400, t));
         let later = t + Duration::from_secs(30);
@@ -385,13 +453,14 @@ mod tests {
         };
         let readers: [Arc<Notify>; 5] = Default::default();
         for (i, r) in readers.iter().enumerate() {
+            g.allocation.register(i as u64 + 1, Priority::Normal);
             g.request(i as u64 + 1, r, 100, t);
         }
         for n in 0..20 {
             t += Duration::from_secs(1);
             let i = n % 5;
             assert!(matches!(
-                g.request(20, &readers[(i + 1) % 5], 100, t),
+                g.request(((i + 1) % 5 + 1) as u64, &readers[(i + 1) % 5], 100, t),
                 Step::Wait
             ));
             assert!(matches!(
@@ -400,8 +469,8 @@ mod tests {
             ));
             g.request(i as u64 + 1, &readers[i], 100, t);
         }
-        g.leave(&readers[0]);
-        assert!(Arc::ptr_eq(g.ready.front().unwrap(), &readers[1]));
+        g.allocation.leave(&readers[0]);
+        assert_eq!(g.allocation.next_id(), Some(2));
     }
     #[test]
     fn live_rate_reset_and_unlimited_wake() {
@@ -411,7 +480,7 @@ mod tests {
             .unwrap();
         rt.block_on(async{
             let mut b=Bandwidth::default();
-            let flow=b.flow(1);
+            let flow=b.flow(1, Priority::Normal);
             assert_eq!(flow.take(65536).await,65536);
             b.set(0,Limit::stored(10000000));
             b.pool.gate.lock().unwrap().global.as_mut().unwrap().credit=100000*SCALE;
@@ -422,5 +491,172 @@ mod tests {
             b.set(0,Limit::Unlimited);
             assert_eq!(tokio::time::timeout(Duration::from_millis(400),read).await.unwrap(),65536);
         });
+    }
+}
+
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+    use Priority::{High, Low, Normal};
+
+    // Simulate continuously backlogged readers. Virtual time advances only
+    // here, independently of Windows timer precision.
+    struct Simulation {
+        gate: Gate,
+        turns: Vec<Arc<Notify>>,
+        now: Instant,
+        rate: u64,
+        bytes: Vec<u64>,
+    }
+    impl Simulation {
+        fn new(rate: u64, priorities: &[Priority]) -> Self {
+            let now = Instant::now();
+            let mut gate = Gate {
+                global: Some(Bucket::new(rate, now)),
+                ..Default::default()
+            };
+            for (i, p) in priorities.iter().enumerate() {
+                gate.allocation.register(i as u64 + 1, *p);
+            }
+            Self {
+                gate,
+                rate,
+                now,
+                turns: (0..priorities.len()).map(|_| Arc::default()).collect(),
+                bytes: vec![0; priorities.len()],
+            }
+        }
+        fn run(&mut self, seconds: u64, demand: &[usize]) {
+            let mut spent = 0;
+            for tick in 1..=seconds * 50 {
+                self.now += Duration::from_millis(20);
+                for &i in demand {
+                    self.gate
+                        .allocation
+                        .eligible(i as u64 + 1, &self.turns[i], self.rate);
+                }
+                while let Some(id) = self.gate.allocation.next_id() {
+                    let i = id as usize - 1;
+                    match self.gate.request(id, &self.turns[i], 65536, self.now) {
+                        Step::Grant(n) => {
+                            assert!(n > 0);
+                            self.bytes[i] += n as u64;
+                            spent += n as u64;
+                            assert!(spent <= self.rate * tick / 50);
+                            self.gate.allocation.eligible(id, &self.turns[i], self.rate);
+                        }
+                        Step::Sleep(d) => {
+                            assert!(!d.is_zero());
+                            if self.gate.allocation.next_id() == Some(id) {
+                                break;
+                            }
+                        }
+                        Step::Wait => panic!("selected reader did not make progress"),
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn weighted_and_equal_shares_with_a_hard_aggregate_ceiling() {
+        for (priorities, rate, expected) in [
+            ([High, Normal, Low], 14, [8, 4, 2]),
+            ([High, High, High], 12, [4, 4, 4]),
+            ([Normal; 3], 6, [2, 2, 2]),
+        ] {
+            let mut s = Simulation::new(rate * 1_000_000, &priorities);
+            s.run(10, &[0, 1, 2]);
+            for (n, want) in s.bytes.iter().zip(expected) {
+                assert!(n.abs_diff(want * 10_000_000) < 100_000, "{n}");
+            }
+        }
+    }
+    #[test]
+    fn capped_and_absent_readers_do_not_hold_a_share() {
+        let mut s = Simulation::new(14_000_000, &[High, Normal, Low]);
+        s.gate.files.insert(1, Bucket::new(2_000_000, s.now));
+        s.run(10, &[0, 1, 2]);
+        assert_eq!(s.bytes[0], 20_000_000);
+        assert!(s.bytes[1].abs_diff(80_000_000) < 100_000);
+        assert!(s.bytes[2].abs_diff(40_000_000) < 100_000);
+        s.gate.allocation.suspend(1, &s.turns[0]);
+        s.bytes.fill(0);
+        s.run(6, &[1, 2]);
+        assert_eq!(s.bytes[0], 0);
+        assert!(s.bytes[1].abs_diff(56_000_000) < 100_000);
+        assert!(s.bytes[2].abs_diff(28_000_000) < 100_000);
+    }
+    #[test]
+    fn sum_of_individual_caps_can_be_lower_than_shared_budget() {
+        let mut s = Simulation::new(10_000_000, &[High, Low]);
+        for id in 1..=2 {
+            s.gate.files.insert(id, Bucket::new(1_000_000, s.now));
+        }
+        s.run(3, &[0, 1]);
+        assert_eq!(s.bytes, [3_000_000; 2]);
+    }
+    #[test]
+    fn fractional_turns_do_not_starve_low_readers() {
+        for levels in [
+            [High, Low, Low, Low, Low, Low, Low, Low],
+            [High, High, High, High, High, High, High, Low],
+        ] {
+            let mut s = Simulation::new(1, &levels);
+            let cycle = levels.iter().map(|p| u64::from(p.weight())).sum::<u64>();
+            s.run(cycle * 3, &[0, 1, 2, 3, 4, 5, 6, 7]);
+            assert_eq!(s.bytes, levels.map(|p| 3 * u64::from(p.weight())));
+        }
+    }
+    #[test]
+    fn late_timers_keep_fractions_without_extra_whole_byte_bursts() {
+        let start = Instant::now();
+        for rate in [1, 7, 10, 12] {
+            let mut now = start;
+            let mut b = Bucket::new(rate, now);
+            for _ in 0..rate * 10 {
+                now += b.delay() + Duration::from_millis(12);
+                assert_eq!(b.available(now), 1);
+                b.credit -= SCALE;
+            }
+            assert!(now - start <= Duration::from_millis(10013));
+            assert_eq!(b.available(now + Duration::from_secs(60)), 1);
+        }
+    }
+
+    #[test]
+    fn tiny_refills_wait_instead_of_spinning_and_small_frames_are_not_padded() {
+        let t = Instant::now();
+        let mut gate = Gate {
+            global: Some(Bucket::new(14_000_000, t)),
+            ..Default::default()
+        };
+        gate.allocation.register(1, High);
+        let r = Arc::default();
+        assert!(
+            matches!(gate.request(1,&r,65536,t+Duration::from_micros(1)),Step::Sleep(d) if d>Duration::from_millis(10))
+        );
+        assert!(matches!(
+            gate.request(1, &r, 3, t + Duration::from_millis(20)),
+            Step::Grant(3)
+        ));
+        assert_eq!(gate.global.unwrap().credit, (280000 - 3) * SCALE);
+    }
+
+    #[test]
+    fn unlimited_skips_scheduling_but_not_file_limits() {
+        let t = Instant::now();
+        let mut gate = Gate::default();
+        let reader = Arc::default();
+        gate.allocation.register(1, Low);
+        assert!(matches!(
+            gate.request(1, &reader, 65536, t),
+            Step::Grant(65536)
+        ));
+        gate.files.insert(1, Bucket::new(1000, t));
+        assert!(matches!(
+            gate.request(1, &reader, 65536, t + Duration::from_millis(10)),
+            Step::Grant(10)
+        ));
+        assert!(gate.allocation.next_id().is_none());
     }
 }

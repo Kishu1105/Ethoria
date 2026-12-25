@@ -329,6 +329,7 @@ fn checkpoint_fixture(root: &Path, id: u64, sealed: bool) -> (Record, storage::P
     }));
     (
         Record {
+            priority: Default::default(),
             id,
             request,
             current,

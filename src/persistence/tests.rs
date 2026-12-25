@@ -5,6 +5,7 @@ use std::{fs, path::Path, time::Instant};
 
 fn sample(dir: &Path, id: u64, status: Status) -> Record {
     Record {
+        priority: Default::default(),
         id,
         request: Request {
             folder: dir.into(),
@@ -234,7 +235,7 @@ fn migrates_v2_copy_preserving_history_and_preferences() {
     assert_eq!(
         c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        4
+        5
     );
     db.queue_edit(&crate::queue::Edit::Add(
         vec![queued(root, 9)].into(),
@@ -355,4 +356,95 @@ fn schema_three_preserves_history_and_limits_survive_only_with_their_file() {
         .unwrap();
     drop(c);
     assert!(Database::open(root).unwrap().speeds().unwrap().is_empty());
+}
+
+#[test]
+fn v4_migration_keeps_queue_history_preferences_limits_and_protected_bytes() {
+    use crate::queue::Edit;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut old = Database::open(root).unwrap();
+    let prefs = Preferences {
+        light: true,
+        simultaneous: Some(5),
+        destination: Some(root.into()),
+        ..Default::default()
+    };
+    old.preferences(&prefs).unwrap();
+    old.save(&sample(root, 1, Status::Cancelled)).unwrap();
+    old.queue_edit(&Edit::Add(
+        vec![queued(root, 3), queued(root, 2)].into(),
+        true,
+    ))
+    .unwrap();
+    old.set_speed(0, Limit::stored(14_000_000)).unwrap();
+    old.set_speed(3, Limit::stored(2_000_000)).unwrap();
+    drop(old);
+    let path = root.join("ethoria.db");
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch(
+        "DROP TRIGGER remove_priority; DROP TABLE download_priorities; PRAGMA user_version=4;",
+    )
+    .unwrap();
+    let blobs = |c: &Connection| {
+        c.prepare("SELECT protected FROM downloads ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let original = blobs(&c);
+    drop(c);
+    let copy = root.join("copy");
+    fs::create_dir(&copy).unwrap();
+    fs::copy(&path, copy.join("ethoria.db")).unwrap();
+    let mut db = Database::open(&copy).unwrap();
+    let c = Connection::open(copy.join("ethoria.db")).unwrap();
+    assert_eq!(
+        c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        5
+    );
+    assert_eq!(blobs(&c), original);
+    assert!(db.boot().unwrap().1 == prefs);
+    let first = page(&db);
+    assert_eq!(first.queue_paused, Some(true));
+    assert_eq!(
+        first.records.iter().map(|r| r.id).collect::<Vec<_>>(),
+        [1, 3, 2]
+    );
+    assert!(first.records.iter().all(|r| r.priority == Priority::Normal));
+    assert_eq!(db.speeds().unwrap().len(), 2);
+    assert!(
+        db.speeds()
+            .unwrap()
+            .contains(&(3, Limit::stored(2_000_000)))
+    );
+    assert!(
+        db.speeds()
+            .unwrap()
+            .contains(&(0, Limit::stored(14_000_000)))
+    );
+    db.set_priority(1, Priority::High).unwrap();
+    db.set_priority(3, Priority::Low).unwrap();
+    db.save(&sample(root, 1, Status::Cancelled)).unwrap();
+    let changed = page(&db);
+    assert_eq!(changed.records[0].priority, Priority::High);
+    assert_eq!(changed.records[1].priority, Priority::Low);
+    c.execute_batch("PRAGMA ignore_check_constraints=ON; UPDATE download_priorities SET weight=CASE id WHEN 1 THEN -2 ELSE 99 END;").unwrap();
+    assert!(
+        page(&db)
+            .records
+            .iter()
+            .all(|r| r.priority == Priority::Normal)
+    );
+    db.set_priority(3, Priority::Normal).unwrap();
+    db.delete(1).unwrap();
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM download_priorities", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }

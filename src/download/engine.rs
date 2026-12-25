@@ -180,7 +180,7 @@ impl Engine {
         let (report_host, host) = watch::channel(host);
         let grant = lend.then(|| Arc::new(tokio::sync::Notify::new()));
         let job = Job {
-            flow: self.bandwidth.flow(record.id),
+            flow: self.bandwidth.flow(record.id, record.priority),
             host: report_host,
             grant: grant.clone(),
             hosts: self.hosts.clone(),

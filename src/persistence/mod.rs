@@ -4,7 +4,7 @@ mod database;
 mod protection;
 #[cfg(test)]
 mod tests;
-use crate::download::{Record, bandwidth::Limit};
+use crate::download::{Record, allocation::Priority, bandwidth::Limit};
 use database::{Database, Page, Remaining};
 use std::{
     collections::VecDeque,
@@ -68,6 +68,7 @@ pub struct Preferences {
 #[derive(Clone)]
 pub enum Change {
     Speed(u64, Limit),
+    Priority(u64, Priority),
     Queue(crate::queue::Edit),
     Save(Box<Record>),
     Remove(u64),
@@ -134,6 +135,7 @@ impl Journal {
                         }
                     };
                     let result = match change {
+                        Change::Priority(id, value) => db.set_priority(id, value).map(|_| None),
                         Change::Speed(id, value) => db.set_speed(id, value).map(|_| None),
                         Change::Queue(edit) => db.queue_edit(&edit).map(|_| None),
                         Change::Load(cursor) => db.page(cursor).map(Some),
@@ -182,9 +184,13 @@ impl Journal {
     }
     pub fn push(&mut self, change: Change) {
         // Coalesce rapid selector changes without replacing an in-flight write.
-        if matches!(change, Change::Prefs(_))
-            && self.queue.len() > usize::from(self.waiting)
-            && matches!(self.queue.back(), Some(Change::Prefs(_)))
+        if self.queue.len() > usize::from(self.waiting)
+            && match (self.queue.back(), &change) {
+                (Some(Change::Prefs(_)), Change::Prefs(_)) => true,
+                (Some(Change::Priority(a, _)), Change::Priority(b, _))
+                | (Some(Change::Speed(a, _)), Change::Speed(b, _)) => a == b,
+                _ => false,
+            }
         {
             self.queue.pop_back();
         }

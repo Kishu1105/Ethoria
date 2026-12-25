@@ -1,4 +1,4 @@
-use super::{Fault, Limit, Preferences, Result, protection};
+use super::{Fault, Limit, Preferences, Priority, Result, protection};
 use crate::{
     download::{
         PauseReason, Receipt, Record, Request, Snapshot, Status, filename, progress::Progress,
@@ -17,7 +17,7 @@ use std::{
 const INVALID: Fault =
     Fault("Invalid history data. The database was preserved. Check a backup before retrying.");
 const PAGE: i64 = 64;
-const SELECT: &str = "SELECT id,name,state,bytes,total,protected FROM downloads WHERE id < ?1 AND state <> 'queued' AND id NOT IN restored_queue ORDER BY id DESC LIMIT ?2";
+const SELECT: &str = "SELECT id,name,state,bytes,total,protected,(SELECT weight FROM download_priorities WHERE id=downloads.id) AS priority FROM downloads WHERE id < ?1 AND state <> 'queued' AND id NOT IN restored_queue ORDER BY id DESC LIMIT ?2";
 pub struct Database {
     conn: Connection,
     _owner: File,
@@ -62,7 +62,7 @@ fn migrate(c: &mut Connection) -> Result<()> {
     c.busy_timeout(Duration::from_millis(600))?;
     c.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")?;
     let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !(0..=4).contains(&version) {
+    if !(0..=5).contains(&version) {
         return Err(Fault(
             "History requires a newer Ethoria version. Your database was left intact.",
         ));
@@ -126,6 +126,24 @@ fn migrate(c: &mut Connection) -> Result<()> {
         )?;
         tx.commit()?;
     }
+    // Normal is represented by no override. The UI can commit a setting
+    // before the worker has saved its initial Connecting record.
+    if version < 5 {
+        let tx = c.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS download_priorities(
+              id INTEGER PRIMARY KEY CHECK(id>0), weight INTEGER NOT NULL CHECK(weight IN (1,4))
+            ) STRICT;
+            CREATE TRIGGER IF NOT EXISTS remove_priority AFTER DELETE ON downloads
+              BEGIN DELETE FROM download_priorities WHERE id=OLD.id; END;
+            PRAGMA user_version=5;",
+        )?;
+        tx.commit()?;
+    }
+    c.execute(
+        "DELETE FROM download_priorities WHERE id NOT IN (SELECT id FROM downloads)",
+        [],
+    )?;
     // A speed edit may arrive just before the first Connecting commit.
     // Discard orphan policies before any such ID can be reused after a crash.
     c.execute(
@@ -198,6 +216,20 @@ impl Database {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(values)
+    }
+    pub fn set_priority(&self, id: u64, priority: Priority) -> Result<()> {
+        let key = integer(id)?;
+        if priority == Priority::Normal {
+            self.conn
+                .execute("DELETE FROM download_priorities WHERE id=?1", [key])?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO download_priorities(id,weight) VALUES(?1,?2)
+                 ON CONFLICT(id) DO UPDATE SET weight=excluded.weight",
+                params![key, priority.weight()],
+            )?;
+        }
+        Ok(())
     }
     pub fn set_speed(&self, id: u64, value: Limit) -> Result<()> {
         match value{
@@ -399,8 +431,8 @@ impl Database {
                         row.get(0)
                     })?;
             let mut stmt = self.conn.prepare(
-                "SELECT d.id,d.name,d.state,d.bytes,d.total,d.protected,q.position,d.mode
-                FROM downloads d LEFT JOIN queue_items q ON q.id=d.id
+                "SELECT d.id,d.name,d.state,d.bytes,d.total,d.protected,q.position,d.mode,p.weight AS priority
+                FROM downloads d LEFT JOIN queue_items q ON q.id=d.id LEFT JOIN download_priorities p ON p.id=d.id
                 WHERE d.state='queued' ORDER BY q.position,d.id",
             )?;
             let mut rows = stmt.query([])?;
@@ -432,6 +464,10 @@ impl Database {
 }
 
 fn decode(row: &rusqlite::Row<'_>, id: u64) -> Result<Record> {
+    let priority = row
+        .get::<_, u8>("priority")
+        .map(Priority::from_weight)
+        .unwrap_or_default();
     let name: String = row.get(1)?;
     filename::validate(&name).map_err(|_| INVALID)?;
     let state: String = row.get(2)?;
@@ -477,6 +513,7 @@ fn decode(row: &rusqlite::Row<'_>, id: u64) -> Result<Record> {
     let Some(details) = details else {
         // No path or request taken from a failed authentication.
         return Ok(Record {
+            priority,
             id,
             current: snap,
             request: Request {
@@ -564,6 +601,7 @@ fn decode(row: &rusqlite::Row<'_>, id: u64) -> Result<Record> {
         _ => Status::Interrupted,
     };
     Ok(Record {
+        priority,
         id,
         request,
         current: snap,

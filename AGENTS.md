@@ -6,6 +6,14 @@ Ethoria Download Manager is an independent, native Windows 10 and 11 x64 desktop
 
 The Phase 1 baseline is the desktop interface. Until the owner requests engine work, keep Start Download disabled and the empty library honest. Do not create sample downloads, simulate traffic or display invented statistics. Keep the release executable free of a console window.
 
+## Licensing and independent identity
+
+- Keep Ethoria open source under GNU AGPL version 3 only (`AGPL-3.0-only`). Preserve the official `LICENSE` text and matching Cargo metadata.
+- Maintain Ethoria's independent repository, history and checkpoints. Do not fork or mirror another project. Preserve the Ethoria and Warp names, original interface and visual identity. Avoid third-party branding or suggestions of affiliation or endorsement.
+- Before importing code, compare it with the existing implementation and verify provenance, license compatibility and obligations for each component and dependency. Prefer selective reuse when it demonstrably reduces work without compromising performance, memory, security, stability or maintainability. Avoid unrelated frameworks and services.
+- Credit actual authors accurately. When incorporating code, record its origin, version or revision, source paths, modifications and dates. Centralize concise factual credits in `ACKNOWLEDGMENTS.md` where permitted. Keep required copyright, license, warranty and attribution notices in place, including prominent modification notices. Never claim reuse before incorporation.
+- Keep product names out of unrelated UI, documentation, identifiers and promotional material. Required legal notices take precedence. Before distribution, verify corresponding source availability, license and notice delivery, and any applicable remote network source offer.
+
 ## Engineering
 
 - Write application logic and UI only in Rust. Use eframe and its egui re-export. Keep the interface native. Avoid web runtimes and embedded browsers.

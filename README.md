@@ -147,4 +147,6 @@ For an optional local bandwidth benchmark, set `ETHORIA_WEIGHT_PROFILE` in the c
 
 Time-based scheduling, browser integration and adaptive Warp segmentation remain future work.
 
-No software license has been selected.
+## License
+
+Ethoria is licensed under the [GNU Affero General Public License version 3 only](LICENSE) (`AGPL-3.0-only`).

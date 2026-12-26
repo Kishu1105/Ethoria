@@ -129,13 +129,22 @@ impl Plan {
     }
 
     pub(super) fn lease(&mut self) -> Option<Lease> {
+        let index = self
+            .window
+            .iter()
+            .position(|slot| matches!(slot.phase, Phase::Missing))?;
+        self.lease_at(index)
+    }
+
+    // Test harnesses can select a particular missing extent in this window.
+    fn lease_at(&mut self, index: usize) -> Option<Lease> {
         if self.changed || self.window.iter().filter(|s| s.needs_reader()).count() >= READERS {
             return None;
         }
-        let slot = self
-            .window
-            .iter_mut()
-            .find(|s| matches!(s.phase, Phase::Missing))?;
+        let slot = self.window.get_mut(index)?;
+        if !matches!(slot.phase, Phase::Missing) {
+            return None;
+        }
         self.last_id = self.last_id.checked_add(1)?;
         slot.id = self.last_id;
         slot.phase = Phase::AwaitingHeaders;
@@ -216,20 +225,25 @@ impl Plan {
         true
     }
 
-    /// A contiguous writer acknowledgment may precede or follow the EOF.
-    pub(super) fn written(&mut self, lease: &Lease, block: Span) -> bool {
-        let Some(index) = self.index(lease) else {
-            return false;
-        };
-        let slot = &mut self.window[index];
+    /// Preflight for the positional writer and for simulated acknowledgments.
+    fn writable(&self, lease: &Lease, block: Span) -> Option<usize> {
+        let index = self.index(lease)?;
+        let slot = &self.window[index];
         let available = match &slot.phase {
             Phase::Reading(body) => body.next(),
             Phase::CleanEof => slot.span.end,
-            _ => return false,
+            _ => return None,
         };
-        if block.start != slot.written || block.end > available || block.end <= block.start {
+        (block.start == slot.written && block.end <= available && block.end > block.start)
+            .then_some(index)
+    }
+
+    /// A contiguous writer acknowledgment may precede or follow the EOF.
+    pub(super) fn written(&mut self, lease: &Lease, block: Span) -> bool {
+        let Some(index) = self.writable(lease, block) else {
             return false;
-        }
+        };
+        let slot = &mut self.window[index];
         slot.written = block.end;
         self.progress.useful += block.len();
         true
@@ -323,6 +337,9 @@ impl Plan {
             && self.progress.useful == self.pin.total
     }
 }
+
+#[path = "positional.rs"]
+mod positional;
 
 #[path = "planner_tests.rs"]
 mod tests;

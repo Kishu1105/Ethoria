@@ -1,4 +1,4 @@
-//! Test-only Warp protocol and lease model. No transport, file or database I/O.
+//! Test-only Warp protocol and lease model. No network or database I/O.
 mod plan;
 mod probe;
 mod tests;

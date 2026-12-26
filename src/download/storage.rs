@@ -450,6 +450,39 @@ pub fn candidate(name: &str, n: usize) -> String {
     format!("{stem} ({n}){suffix}")
 }
 
+// The Warp model keeps the exclusive handle but never uses sequential
+// buffering, prefix truncation, automatic deletion or publication.
+#[cfg(test)]
+impl Partial {
+    pub(super) fn positional(
+        folder: &Path,
+        name: &str,
+        total: u64,
+    ) -> Result<(Self, Stamp), &'static str> {
+        validate(name)?;
+        if !folder.is_absolute() || !folder.is_dir() {
+            return Err(UNAVAILABLE);
+        }
+        check_space(folder, Some(total))?;
+        let mut partial = Self::create(folder, name)?;
+        partial.preserve = true;
+        partial.rebuffer(0)?;
+        let stamp = partial.checkpoint(folder, 0)?;
+        Ok((partial, stamp))
+    }
+
+    pub(super) fn checked_handle(&mut self, stamp: &Stamp) -> io::Result<&File> {
+        let file = self.writer.get_ref();
+        if self.path != stamp.path
+            || identity(file) != Ok(stamp.identity)
+            || self.verify(&self.folder, file.metadata()?.len()).is_err()
+        {
+            return Err(io::Error::other(UNAVAILABLE));
+        }
+        Ok(file)
+    }
+}
+
 impl Drop for Partial {
     fn drop(&mut self) {
         if !self.finalized && !self.preserve {

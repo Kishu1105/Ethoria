@@ -371,9 +371,34 @@ impl Database {
             .execute("DELETE FROM downloads WHERE id=?1", [integer(id)?])?;
         Ok(())
     }
-    pub fn clear(&self, all: bool) -> Result<()> {
-        self.conn.execute("DELETE FROM downloads WHERE state='completed' OR (?1 AND state IN ('failed','cancelled'))",[all])?;
-        Ok(())
+    pub fn clear(&self, all: bool, active: &[u64]) -> Result<Vec<u64>> {
+        // A retry may still have its old failed/cancelled state on disk
+        // until the worker commits Connecting. Exclude those live IDs.
+        let mut sql = String::from(
+            "DELETE FROM downloads WHERE id>0 AND (state='completed' OR (? AND state IN ('failed','cancelled')))",
+        );
+        if !active.is_empty() {
+            sql.push_str(" AND id NOT IN (?");
+            for _ in 1..active.len() {
+                sql.push_str(",?");
+            }
+            sql.push(')');
+        }
+        sql.push_str(" RETURNING id");
+        let tx = self.conn.unchecked_transaction()?;
+        let mut args = vec![i64::from(all)];
+        for &id in active {
+            args.push(integer(id)?);
+        }
+        let mut ids = tx
+            .prepare(&sql)?
+            .query_map(rusqlite::params_from_iter(args), |row| {
+                Ok(row.get::<_, i64>(0)? as u64)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.commit()?;
+        ids.sort_unstable();
+        Ok(ids)
     }
 
     pub fn page(&self, before: u64) -> Result<Page> {

@@ -658,3 +658,5 @@ fn scale_without_network() {
 }
 #[path = "parallel_tests.rs"]
 mod parallel;
+#[path = "retention_tests.rs"]
+mod retention;

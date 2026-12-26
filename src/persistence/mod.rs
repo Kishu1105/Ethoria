@@ -73,7 +73,7 @@ pub enum Change {
     Queue(crate::queue::Edit),
     Save(Box<Record>),
     Remove(u64),
-    Clear(bool),
+    Clear { all: bool, active: Vec<u64> },
     Prefs(Preferences),
     Load(u64),
 }
@@ -96,10 +96,16 @@ impl Writer {
         rx.await.map_err(|_| WORKER)?
     }
 }
+pub enum Outcome {
+    Applied,
+    Loaded(Page),
+    Cleared(Vec<u64>),
+}
+
 pub struct Journal {
     pub speeds: Vec<(u64, Limit)>,
     tx: tokio::sync::mpsc::Sender<Operation>,
-    rx: Receiver<Result<Option<Page>>>,
+    rx: Receiver<Result<Outcome>>,
     queue: VecDeque<Change>,
     waiting: bool,
     pub error: Option<Fault>,
@@ -136,14 +142,20 @@ impl Journal {
                         }
                     };
                     let result = match change {
-                        Change::Priority(id, value) => db.set_priority(id, value).map(|_| None),
-                        Change::Speed(id, value) => db.set_speed(id, value).map(|_| None),
-                        Change::Queue(edit) => db.queue_edit(&edit).map(|_| None),
-                        Change::Load(cursor) => db.page(cursor).map(Some),
-                        Change::Save(r) => db.save(&r).map(|_| None),
-                        Change::Remove(id) => db.delete(id).map(|_| None),
-                        Change::Clear(all) => db.clear(all).map(|_| None),
-                        Change::Prefs(p) => db.preferences(&p).map(|_| None),
+                        Change::Priority(id, value) => {
+                            db.set_priority(id, value).map(|_| Outcome::Applied)
+                        }
+                        Change::Speed(id, value) => {
+                            db.set_speed(id, value).map(|_| Outcome::Applied)
+                        }
+                        Change::Queue(edit) => db.queue_edit(&edit).map(|_| Outcome::Applied),
+                        Change::Load(cursor) => db.page(cursor).map(Outcome::Loaded),
+                        Change::Save(r) => db.save(&r).map(|_| Outcome::Applied),
+                        Change::Remove(id) => db.delete(id).map(|_| Outcome::Applied),
+                        Change::Clear { all, active } => {
+                            db.clear(all, &active).map(Outcome::Cleared)
+                        }
+                        Change::Prefs(p) => db.preferences(&p).map(|_| Outcome::Applied),
                     };
                     if reply.send(result).is_err() {
                         break;
@@ -228,7 +240,7 @@ impl Journal {
         self.error = None;
         self.dispatch()
     }
-    pub fn poll(&mut self) -> Option<(Change, Option<Page>)> {
+    pub fn poll(&mut self) -> Option<(Change, Outcome)> {
         if !self.waiting {
             return None;
         }
@@ -243,10 +255,10 @@ impl Journal {
                 self.error = Some(e);
                 None
             }
-            Ok(page) => {
+            Ok(outcome) => {
                 let change = self.queue.pop_front()?;
                 self.dispatch();
-                Some((change, page))
+                Some((change, outcome))
             }
         }
     }

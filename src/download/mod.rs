@@ -15,7 +15,7 @@ mod tests;
 
 use crate::{
     models::Category,
-    persistence::{Change, Journal},
+    persistence::{Change, Journal, Outcome},
 };
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Receipt {
@@ -210,7 +210,7 @@ pub struct Library {
 impl Library {
     pub fn restore(mut journal: Journal, next_id: u64) -> Self {
         let mut engine = engine::Engine::default();
-        for (id, limit) in journal.speeds.drain(..) {
+        for (id, limit) in std::mem::take(&mut journal.speeds) {
             engine.bandwidth.set(id, limit);
         }
         Self {
@@ -260,6 +260,7 @@ impl Library {
         }
     }
     pub fn clear(&mut self, all: bool) {
+        let active = self.active_ids();
         if let Some(j) = &mut self.journal
             && !j.busy()
         {
@@ -267,7 +268,7 @@ impl Library {
                 !matches!(r.current.status, Status::Completed | Status::Missing)
                     && !(all && matches!(r.current.status, Status::Failed(_) | Status::Cancelled))
             });
-            j.push(Change::Clear(all))
+            j.push(Change::Clear { all, active })
         }
     }
     pub fn unsaved(&self) -> Option<(u64, &'static str)> {
@@ -340,23 +341,27 @@ impl Library {
     }
     fn poll_history(&mut self) {
         let Some(j) = &mut self.journal else { return };
-        let Some((op, page)) = j.poll() else { return };
-        if let Some(page) = page {
-            j.invalid |= page.invalid;
-            j.remaining = page.remaining;
-            if let Some(paused) = page.queue_paused {
-                for record in &page.records {
-                    if record.current.status == Status::Queued {
-                        self.schedule.append(record.id)
+        let Some((op, outcome)) = j.poll() else {
+            return;
+        };
+        match (op, outcome) {
+            (_, Outcome::Loaded(page)) => {
+                j.invalid |= page.invalid;
+                j.remaining = page.remaining;
+                if let Some(paused) = page.queue_paused {
+                    for record in &page.records {
+                        if record.current.status == Status::Queued {
+                            self.schedule.append(record.id)
+                        }
                     }
+                    self.schedule.restore(paused);
+                    self.restoring = false;
                 }
-                self.schedule.restore(paused);
-                self.restoring = false;
+                self.records.extend(page.records);
             }
-            self.records.extend(page.records);
-        }
-        match op {
-            Change::Save(r) if matches!(r.current.status, Status::Paused(_)) => {
+            (Change::Save(r), Outcome::Applied)
+                if matches!(r.current.status, Status::Paused(_)) =>
+            {
                 if let Some(saved) = self
                     .records
                     .iter_mut()
@@ -365,7 +370,19 @@ impl Library {
                     saved.current.status = r.current.status;
                 }
             }
-            Change::Clear(_) => {
+            (
+                Change::Remove(id) | Change::Queue(crate::queue::Edit::Remove(id)),
+                Outcome::Applied,
+            ) => {
+                self.engine.bandwidth.retire(&[id]);
+            }
+            (_, Outcome::Cleared(ids)) => {
+                // SQLite also sees rows below the history cursor and locked
+                // rows whose protected details could not be decoded.
+                self.records.retain(|r| {
+                    r.current.status != Status::Locked || ids.binary_search(&r.id).is_err()
+                });
+                self.engine.bandwidth.retire(&ids);
                 // Reload counts and the next slice below the loaded boundary.
                 if j.remaining.total > 0 {
                     j.push(Change::Load(j.remaining.before))
@@ -602,10 +619,13 @@ impl Library {
                         | Status::Cancelled
                 )
         });
-        if count != self.records.len()
-            && let Some(j) = &mut self.journal
-        {
-            j.push(Change::Remove(id))
+        if count != self.records.len() {
+            self.cancel_resume(id);
+            if let Some(j) = &mut self.journal {
+                j.push(Change::Remove(id))
+            } else {
+                self.engine.bandwidth.retire(&[id]);
+            }
         }
     }
     pub fn poll(&mut self) {

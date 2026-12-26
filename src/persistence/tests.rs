@@ -70,6 +70,24 @@ fn migration_preferences_destinations_and_exclusive_session() {
 }
 
 #[test]
+fn inactive_clear_protects_retries_before_their_first_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut db = Database::open(root).unwrap();
+    for id in 1..=3 {
+        db.save(&sample(root, id, Status::Cancelled)).unwrap();
+        db.set_speed(id, Limit::stored(1234)).unwrap();
+        db.set_priority(id, Priority::High).unwrap();
+    }
+    // The worker hasn't written Connecting for these two IDs yet.
+    assert_eq!(db.clear(true, &[1, 3]).unwrap(), [2]);
+    let rows = page(&db).records;
+    assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [3, 1]);
+    assert!(rows.iter().all(|r| r.priority == Priority::High));
+    assert_eq!(db.speeds().unwrap().len(), 2);
+}
+
+#[test]
 fn completion_missing_update_delete_clear_and_id_high_water() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -87,11 +105,11 @@ fn completion_missing_update_delete_clear_and_id_high_water() {
     let rows = page(&db).records;
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[2].current.status, Status::Completed);
-    db.clear(false).unwrap();
+    db.clear(false, &[]).unwrap();
     assert_eq!(page(&db).records.len(), 2);
     db.delete(2).unwrap();
     assert_eq!(page(&db).records.len(), 1);
-    db.clear(true).unwrap();
+    db.clear(true, &[]).unwrap();
     drop(db);
     let db = Database::open(root).unwrap();
     assert!(page(&db).records.is_empty());

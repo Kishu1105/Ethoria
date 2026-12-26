@@ -353,6 +353,8 @@ async fn process(
     if !matches!(snapshot.status, Status::Paused(_)) {
         snapshot.receipt = None;
     }
+    // Once the terminal snapshot is visible the UI may remove this ID.
+    drop(job.flow);
     job.events.send_replace(snapshot);
 }
 

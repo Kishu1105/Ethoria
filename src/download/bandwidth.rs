@@ -241,6 +241,37 @@ impl Bandwidth {
         drop(g);
         self.pool.changed.notify_waiters();
     }
+    // Only for permanently deleted records. An attempt owns its flag until
+    // Flow::drop unregisters its account and leaves any pending turn.
+    pub(super) fn retire(&mut self, ids: &[u64]) {
+        if self.flags.is_empty() || ids.is_empty() {
+            return;
+        }
+        let mut gate = self.pool.gate.lock().unwrap();
+        for &id in ids {
+            if id != 0
+                && self
+                    .flags
+                    .get(&id)
+                    .is_some_and(|flag| Arc::strong_count(flag) == 1)
+            {
+                self.flags.remove(&id);
+                gate.files.remove(&id);
+                #[cfg(test)]
+                gate.totals.remove(&id);
+            }
+        }
+        // Return large sparse tables after a clear, keeping room for reuse.
+        if ids.len() > 1 {
+            if gate.files.capacity() >= 1024 && gate.files.len() < gate.files.capacity() / 4 {
+                gate.files.shrink_to(64);
+            }
+            drop(gate);
+            if self.flags.capacity() >= 1024 && self.flags.len() < self.flags.capacity() / 4 {
+                self.flags.shrink_to(64);
+            }
+        }
+    }
     fn change_priority(&self, id: u64, priority: Priority) {
         self.pool
             .gate
@@ -322,6 +353,11 @@ impl Drop for Flow {
 
 impl Library {
     #[cfg(test)]
+    pub(crate) fn bandwidth_entries(&self) -> (usize, usize) {
+        let bw = &self.engine.bandwidth;
+        (bw.flags.len(), bw.pool.gate.lock().unwrap().files.len())
+    }
+    #[cfg(test)]
     pub fn rate_totals(&self) -> (Instant, Vec<(u64, u64)>) {
         let g = self.engine.bandwidth.pool.gate.lock().unwrap();
         (
@@ -391,6 +427,35 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retirement_preserves_live_readers_and_releases_the_last_waiter() {
+        let mut bw = Bandwidth::default();
+        let cap = Limit::stored(500);
+        bw.set(0, cap);
+        bw.set(1, cap);
+        let flow = bw.flow(1, Priority::High);
+        let turn = Arc::downgrade(&flow.turn);
+        let flag = Arc::downgrade(&flow.limited);
+        {
+            let mut gate = bw.pool.gate.lock().unwrap();
+            assert!(gate.allocation.eligible(1, &flow.turn, 500));
+        }
+        bw.retire(&[0, 1, 2]);
+        assert!(Arc::ptr_eq(&flow.limited, &bw.flags[&1]));
+        assert_eq!(bw.get(1), cap);
+        assert_eq!(flow.priority(), Priority::High);
+        drop(flow);
+        assert!(turn.upgrade().is_none());
+        bw.retire(&[1]);
+        bw.retire(&[1]);
+        assert!(flag.upgrade().is_none());
+        assert_eq!(bw.get(0), cap);
+        let gate = bw.pool.gate.lock().unwrap();
+        assert!(bw.flags.is_empty() && gate.files.is_empty());
+        assert_eq!(gate.allocation.next_id(), None);
+        assert_eq!(gate.allocation.priority(1), Priority::Normal);
+    }
+
     #[test]
     fn decimal_units_are_exact_and_round_trip() {
         assert_eq!(Limit::parse(" 1.125 ", true).unwrap().bytes(), 1_125_000);

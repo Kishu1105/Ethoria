@@ -86,6 +86,9 @@ impl Library {
         };
         if action == Action::Remove {
             self.records.retain(|r| r.id != id);
+            if self.journal.is_none() {
+                self.engine.bandwidth.retire(&[id]);
+            }
             if self.schedule.len() == 0 && self.schedule.processing == Processing::Ready {
                 self.schedule.processing = Processing::Running;
             }

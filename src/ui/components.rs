@@ -130,7 +130,7 @@ pub fn modes(ui: &Ui, bounds: Rect, mode: &mut DownloadMode, colors: Palette) {
     let options = DownloadMode::ALL.map(|mode| {
         let icon = match mode {
             DownloadMode::Normal => Icon::Normal,
-            DownloadMode::Prism => Icon::Prism,
+            DownloadMode::Warp => Icon::Warp,
         };
         (mode, mode.label(), icon)
     });

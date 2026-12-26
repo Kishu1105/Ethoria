@@ -63,10 +63,10 @@ pub fn show(ctx: &Context, state: &mut AppState, c: Palette) {
         );
         label(255., "Default mode", theme::SMALL, c.text);
         components::modes(ui, field(235.), &mut state.mode, c);
-        if state.mode == crate::models::DownloadMode::Prism {
+        if state.mode == crate::models::DownloadMode::Warp {
             label(
                 281.,
-                "Prism is a preview. Select Normal to download.",
+                "Warp is a preview. Select Normal to download.",
                 theme::META,
                 c.secondary,
             );

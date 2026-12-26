@@ -57,7 +57,8 @@ pub struct Preferences {
     #[serde(default = "legacy_limit", deserialize_with = "read_limit")]
     pub simultaneous: Option<u8>,
     pub light: bool,
-    pub prism: bool,
+    #[serde(alias = "prism")]
+    pub warp: bool,
     pub destination: Option<PathBuf>,
     pub size: Option<[f32; 2]>,
     pub position: Option<[f32; 2]>,

@@ -402,8 +402,8 @@ fn retry_wait_and_review_saved_at_minimum_and_default_size() {
     app.frame(vec![]);
     app.click(pos2(60., 560.));
     assert_eq!(app.state.theme, Theme::Light);
-    app.click_text("Prism");
-    assert_eq!(app.state.mode, DownloadMode::Prism);
+    app.click_text("Warp");
+    assert_eq!(app.state.mode, DownloadMode::Warp);
     assert!(app.labels.iter().any(|s| s.starts_with("Wait ")));
     app.click_text("Review saved (1)");
     assert_eq!(app.state.category, Category::Paused);
@@ -763,7 +763,7 @@ fn settings_edit_live_preferences_and_close() {
     app.click(pos2(802., 308.));
     assert_eq!(app.state.library.limit(), 4);
     app.click(pos2(767., 397.));
-    assert_eq!(app.state.mode, crate::models::DownloadMode::Prism);
+    assert_eq!(app.state.mode, crate::models::DownloadMode::Warp);
     app.click(pos2(659., 496.));
     assert_eq!(app.state.theme, eframe::egui::Theme::Light);
     app.click_text("Done");
@@ -1108,4 +1108,79 @@ fn priority_targets_the_selected_row_and_markers_fit_both_themes() {
     let rect = app.text_boxes.iter().find(|(s, _)| s == &name).unwrap().1;
     assert!(rect.left() < 338.);
     assert_eq!(app.state.library.speed_limit(2).bytes(), 512000);
+}
+
+#[test]
+fn warp_blocks_valid_single_and_multiple_downloads() {
+    use crate::models::DownloadMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Dashboard::new();
+    app.state.destination = Some(dir.path().to_owned());
+    app.click_text("Warp");
+    app.click_text("New Download");
+    app.frame(vec![Event::Paste("http://127.0.0.1:1/sample.zip".into())]);
+    app.frame(vec![]);
+    assert_eq!(
+        app.state.draft.as_ref().unwrap().validate(),
+        Err(DownloadMode::WARP_PREVIEW)
+    );
+    app.click_text("Start Download");
+    assert!(app.state.draft.is_some());
+
+    app.click_text("Multiple URLs");
+    app.frame(vec![Event::Paste(
+        "\nhttp://127.0.0.1:1/another.zip".into(),
+    )]);
+    app.frame(vec![]);
+    assert_eq!(app.state.multiple.as_ref().unwrap().parsed.urls.len(), 2);
+    assert!(app.labels.iter().any(|s| s == DownloadMode::WARP_PREVIEW));
+    app.click_text("Start Queue");
+    assert!(app.state.draft.is_some());
+    assert!(app.state.library.records().is_empty());
+    assert!(!app.state.library.active());
+}
+
+#[test]
+fn warp_streaks_follow_the_selector_foreground_in_both_themes() {
+    use crate::models::DownloadMode;
+    use eframe::egui::{Shape, Theme};
+
+    let bounds = Rect::from_min_size(pos2(30., 30.), vec2(212., 34.));
+    for theme in [Theme::Dark, Theme::Light] {
+        let ctx = Context::default();
+        theme::install(&ctx, theme, theme::fonts());
+        let palette = theme::Palette::new(theme);
+        for (mut mode, hover, expected) in [
+            (DownloadMode::Normal, false, palette.secondary),
+            (DownloadMode::Normal, true, palette.text),
+            (DownloadMode::Warp, true, palette.base),
+            (DownloadMode::Warp, false, palette.base),
+        ] {
+            let pos = if hover {
+                bounds.center() + vec2(50., 0.)
+            } else {
+                Pos2::ZERO
+            };
+            let input = RawInput {
+                events: vec![Event::PointerMoved(pos)],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                super::components::modes(ui, bounds, &mut mode, palette)
+            });
+            output.textures_delta.clear();
+            let mut streaks = 0;
+            for shape in output.shapes {
+                if let Shape::Path(path) = shape.shape
+                    && path.points[0].x > bounds.center().x
+                {
+                    assert!(path.closed);
+                    assert_eq!(path.fill, expected);
+                    streaks += 1;
+                }
+            }
+            assert_eq!(streaks, 8);
+        }
+    }
 }

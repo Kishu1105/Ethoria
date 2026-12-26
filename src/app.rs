@@ -48,8 +48,8 @@ impl Draft {
         if self.folder.is_none() {
             return Err("Choose a destination folder.");
         }
-        if self.mode == DownloadMode::Prism {
-            return Err("Prism acceleration is unavailable. Select Normal to download.");
+        if self.mode == DownloadMode::Warp {
+            return Err(DownloadMode::WARP_PREVIEW);
         }
         Ok(())
     }
@@ -194,7 +194,7 @@ impl AppState {
         };
         let mut prefs = j.prefs.clone();
         prefs.light = self.theme == Theme::Light;
-        prefs.prism = self.mode == DownloadMode::Prism;
+        prefs.warp = self.mode == DownloadMode::Warp;
         prefs.destination.clone_from(&self.destination);
         ctx.input(|i| {
             let v = i.viewport();
@@ -342,8 +342,8 @@ impl Ethoria {
                 if j.prefs.light {
                     state.theme = Theme::Light
                 }
-                if j.prefs.prism {
-                    state.mode = DownloadMode::Prism
+                if j.prefs.warp {
+                    state.mode = DownloadMode::Warp
                 }
                 state.destination = j.prefs.destination.clone();
                 if state.destination.is_none() {
@@ -409,27 +409,27 @@ mod tests {
     #[test]
     fn cancelling_a_draft_preserves_the_selected_mode() {
         let mut state = AppState {
-            mode: DownloadMode::Prism,
+            mode: DownloadMode::Warp,
             ..Default::default()
         };
         state.new_download();
         let draft = state.draft.as_mut().unwrap();
-        assert_eq!(draft.mode, DownloadMode::Prism);
+        assert_eq!(draft.mode, DownloadMode::Warp);
         draft.mode = DownloadMode::Normal;
         draft.url.push_str("https://example.org/a.zip");
         state.draft = None;
         state.new_download();
         let fresh = state.draft.unwrap();
         assert!(fresh.url.is_empty());
-        assert_eq!(fresh.mode, DownloadMode::Prism);
+        assert_eq!(fresh.mode, DownloadMode::Warp);
     }
 
     #[test]
-    fn explicit_name_is_never_replaced_and_prism_cannot_submit() {
+    fn explicit_name_is_never_replaced_and_warp_cannot_submit() {
         let dir = tempfile::tempdir().unwrap();
         let mut d = Draft {
             url: "  https://example.org/a.zip  ".into(),
-            mode: DownloadMode::Prism,
+            mode: DownloadMode::Warp,
             folder: Some(dir.path().into()),
             edited: false,
             name: String::new(),

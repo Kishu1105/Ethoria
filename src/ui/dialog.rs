@@ -241,8 +241,8 @@ pub fn show(ctx: &Context, state: &mut AppState, colors: Palette, opening: bool)
         let validation = if let Some(input) = &state.multiple {
             if draft.folder.is_none() {
                 Err("Choose a destination folder.")
-            } else if draft.mode == DownloadMode::Prism {
-                Err("Prism acceleration is unavailable. Select Normal to download.")
+            } else if draft.mode == DownloadMode::Warp {
+                Err(DownloadMode::WARP_PREVIEW)
             } else if !input.parsed.issues.is_empty() || input.parsed.urls.is_empty() {
                 Err(details.as_str())
             } else {
@@ -253,8 +253,8 @@ pub fn show(ctx: &Context, state: &mut AppState, colors: Palette, opening: bool)
         };
         let message = if let Some(message) = state.folder_error {
             message
-        } else if draft.mode == DownloadMode::Prism {
-            "Prism acceleration is unavailable. Select Normal to download."
+        } else if draft.mode == DownloadMode::Warp {
+            DownloadMode::WARP_PREVIEW
         } else if let Err(message) = validation {
             message
         } else if state.multiple.is_some() {

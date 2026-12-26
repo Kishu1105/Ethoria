@@ -76,7 +76,7 @@ pub enum Icon {
     Close,
     Folder,
     Normal,
-    Prism,
+    Warp,
 }
 
 impl Icon {
@@ -292,9 +292,38 @@ impl Icon {
                     line(x, y, x, 5.);
                 }
             }
-            Self::Prism => {
-                path(&[(0., -7.), (7., 5.5), (-7., 5.5), (0., -7.)]);
-                path(&[(-3.5, -1.), (3.5, -1.), (0., 5.), (-3.5, -1.)]);
+            Self::Warp => {
+                // Mirror one pair of streaks on the shared 20-point grid.
+                // Each streak is one capsule, with finer caps at high pixel densities.
+                let steps = if stroke.width * p.ctx().pixels_per_point() > 4. {
+                    12
+                } else {
+                    4
+                };
+                let turn =
+                    eframe::egui::emath::Rot2::from_angle(std::f32::consts::PI / steps as f32);
+                for sx in [-1., 1.] {
+                    for sy in [-1., 1.] {
+                        for (x, y, u, v) in [(9., 6.9, 2., 3.), (6.7, 2., 3.1, 1.25)] {
+                            let a = pt(sx * x, sy * y);
+                            let b = pt(sx * u, sy * v);
+                            let axis = (b - a).normalized();
+                            let normal = vec2(-axis.y, axis.x) * (stroke.width * 0.5);
+                            let mut points = Vec::with_capacity(2 * (steps + 1));
+                            for (end, mut offset) in [(a, normal), (b, -normal)] {
+                                for _ in 0..=steps {
+                                    points.push(end + offset);
+                                    offset = turn * offset;
+                                }
+                            }
+                            p.add(eframe::egui::Shape::convex_polygon(
+                                points,
+                                color,
+                                Stroke::NONE,
+                            ));
+                        }
+                    }
+                }
             }
         }
     }

@@ -2,16 +2,18 @@
 pub enum DownloadMode {
     #[default]
     Normal,
-    Prism,
+    Warp,
 }
 
 impl DownloadMode {
-    pub const ALL: [Self; 2] = [Self::Normal, Self::Prism];
+    pub const WARP_PREVIEW: &'static str =
+        "Warp acceleration is unavailable. Select Normal to download.";
+    pub const ALL: [Self; 2] = [Self::Normal, Self::Warp];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Normal => "Normal",
-            Self::Prism => "Prism",
+            Self::Warp => "Warp",
         }
     }
 }

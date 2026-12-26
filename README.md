@@ -12,7 +12,7 @@ Ethoria downloads independent HTTP and HTTPS files simultaneously in **Normal** 
 2. Click **New Download**, then press **Ctrl+V** to paste a direct link. Prefer HTTPS. Addresses with embedded usernames or passwords are rejected.
 3. Review the filename. Edit it to keep your choice. Otherwise a valid filename from the server can take priority over the name from the final URL, the original URL or the fallback.
 4. Keep the Windows Downloads folder or select **Browse**. The next download starts with the last submitted folder.
-5. Select **Normal** and click **Start Download**. **Prism** remains available as a preview. Acceleration is unavailable, so choose Normal explicitly to start.
+5. Select **Normal** and click **Start Download**. **Warp** remains available as a preview. Acceleration is unavailable, so choose Normal explicitly to start.
 6. Follow the row for measured speed, bytes, progress and estimated time. Sizes use decimal units (1 MB = 1,000,000 bytes). A dotted track indicates an unknown total. The static waveform is decorative.
 7. Click the **Pause** icon to save your progress. Other files continue independently. The dashboard adds the measured rates of rows currently downloading.
 8. Choose **Resume** on a paused row to request only the remaining bytes. If the server cannot safely resume, **Restart** asks before discarding progress and downloading again. A temporary interruption can leave a resumable record.
@@ -145,6 +145,6 @@ For an optional local bandwidth benchmark, set `ETHORIA_WEIGHT_PROFILE` in the c
 
 ## Planned work
 
-Time-based scheduling, browser integration and adaptive Prism segmentation remain future work.
+Time-based scheduling, browser integration and adaptive Warp segmentation remain future work.
 
 No software license has been selected.

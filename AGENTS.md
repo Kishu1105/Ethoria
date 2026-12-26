@@ -13,7 +13,7 @@ The Phase 1 baseline is the desktop interface. Until the owner requests engine w
 - Keep ZIP separate from Archives. Compare final extensions without regard to ASCII case. Keep filename hints separate from network validation and actual destination handling.
 - Keep UI work event-driven. Future engine work should use a separate module and pass commands and progress events across a clear boundary. Never block the UI on downloads, disk writes or worker completion.
 - Add dependencies only for current functionality. Review features and Windows compatibility, preserve `Cargo.lock` and keep `target/` out of Git. Do not introduce an async runtime, HTTP client or database before the corresponding feature is in scope.
-- **Normal** prioritizes reliable, efficient transfers and low resource usage. **Prism** prioritizes throughput using adaptive segmentation within server limits. Support servers that do not accept ranges.
+- **Normal** prioritizes reliable, efficient transfers and low resource usage. **Warp** is preview-only. Its future goal is higher throughput using adaptive segmentation within server limits. Support servers that do not accept ranges.
 
 ## Visual system
 

@@ -52,7 +52,7 @@ fn migration_preferences_destinations_and_exclusive_session() {
     let mut p = Preferences {
         destination: Some(dir.path().into()),
         light: true,
-        prism: true,
+        warp: true,
         size: Some([1040., 680.]),
         position: Some([15., 57.]),
         maximized: true,
@@ -198,7 +198,7 @@ fn migrates_v2_copy_preserving_history_and_preferences() {
     let mut old = Database::open(root).unwrap();
     let prefs = Preferences {
         light: true,
-        prism: true,
+        warp: true,
         destination: Some(root.to_owned()),
         ..Default::default()
     };
@@ -447,4 +447,43 @@ fn v4_migration_keeps_queue_history_preferences_limits_and_protected_bytes() {
             .unwrap(),
         0
     );
+}
+
+#[test]
+fn legacy_mode_preferences_restore_and_save_under_warp() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db = Database::open(root).unwrap();
+    let conn = Connection::open(root.join("ethoria.db")).unwrap();
+
+    for enabled in [true, false] {
+        let legacy = serde_json::json!({
+            "prism": enabled,
+            "simultaneous": 5,
+            "light": true,
+            "maximized": false,
+        });
+        let protected = protection::protect(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO preferences(id,data) VALUES(1,?1)",
+            [protected],
+        )
+        .unwrap();
+
+        let (_, prefs) = db.boot().unwrap();
+        assert_eq!(prefs.warp, enabled);
+        assert_eq!(prefs.simultaneous, Some(5));
+        assert!(prefs.light);
+
+        db.preferences(&prefs).unwrap();
+        let bytes: Vec<u8> = conn
+            .query_row("SELECT data FROM preferences WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&protection::unprotect(&bytes).unwrap()).unwrap();
+        assert_eq!(saved["warp"], enabled);
+        assert!(saved.get("prism").is_none());
+    }
 }

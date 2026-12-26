@@ -343,11 +343,11 @@ fn speed(ui: &Ui, bounds: Rect, mode: &mut DownloadMode, wave: &mut Waveform, ra
     let start = (selector.right() + 22.).max(bounds.left() + bounds.width() * 0.32);
     let art = Rect::from_min_max(pos2(start, bounds.top() + 12.), bounds.max - vec2(24., 12.));
     wave.paint(p, art);
-    if *mode == DownloadMode::Prism {
+    if *mode == DownloadMode::Warp {
         p.text(
             selector.left_bottom() + vec2(0., 10.),
             Align2::LEFT_CENTER,
-            "Prism acceleration unavailable",
+            "Warp acceleration unavailable",
             theme::CAPTION,
             colors.secondary,
         );

@@ -1,4 +1,8 @@
 //! Only a validated, single, identity-encoded suffix may extend a partial file.
+#[cfg(test)]
+#[path = "warp/mod.rs"]
+mod warp;
+
 use super::{PauseReason, retry::Backoff};
 use reqwest::{
     Client, Response, StatusCode, Url,

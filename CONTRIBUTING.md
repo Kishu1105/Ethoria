@@ -2,16 +2,41 @@
 
 Start small. A clear bug report, a better explanation of a confusing control or a test for a missed edge case all help. Please read the [code of conduct](CODE_OF_CONDUCT.md) and use [private reporting](SECURITY.md) for security concerns.
 
+## Current focus
+
+We are in **[Phase 5C — Warp performance and efficiency](ROADMAP.md#phase-5c)**. Phase **5C.1** is complete. A free reader can now take the next available range without waiting for the other reader. **[Phase 5C.2](ROADMAP.md#phase-5c2) is next.** We want to reuse HTTP connections and test larger requests while keeping each 4 MiB integrity check.
+
+The [full roadmap](ROADMAP.md) covers CPU and memory work, adaptive connections, recovery and the Windows beta. Normal is the working desktop mode. Warp is test-only. Contributions to Normal, accessibility, documentation and tests are welcome throughout these phases.
+
 ## First contributions
 
-Check open issues and discuss your idea before starting. These are suggestions, not assigned tasks.
+You can help without writing Rust. Pick an [open issue](https://github.com/Kishu1105/Ethoria/issues) and comment with what you plan to check. If someone is already working on it, offer a second test environment or review their results.
 
-- Walk through the [build instructions](README.md#build-and-run) on a clean Windows setup and document any missing prerequisite.
-- Add a short troubleshooting example for a server that ignores a resume request.
-- Add a table-driven test for mixed-case compound extensions such as `sample.TAR.GZ` and `sample.ZIP`.
-- Test that queue positions stay clear when a search hides the next file.
-- Check both themes at 125% and 150% scaling. Report any clipped labels with window size and a synthetic screenshot.
-- Review keyboard focus in **Multiple URLs** after correcting an invalid line and propose a regression test.
+| Task | Where to start | What to share |
+| --- | --- | --- |
+| [#1 · Check the Windows build guide](https://github.com/Kishu1105/Ethoria/issues/1) | Follow [Build and run](README.md#build-and-run) on a clean Windows x64 setup. | Your Windows and Rust versions, the first unclear step and a suggested correction. |
+| [#2 · Explain a failed resume](https://github.com/Kishu1105/Ethoria/issues/2) | Read [After a disconnect or restart](docs/downloads.md#after-a-disconnect-or-restart). | A short example showing why a server might ignore a range request and when restarting loses progress. |
+| [#3 · Check display scaling](https://github.com/Kishu1105/Ethoria/issues/3) | Try both themes at 125% and 150% scaling. | The window size, scale and any clipped labels. Use synthetic downloads in screenshots. |
+
+For a small Rust change, consider a table-driven test for mixed-case extensions such as `sample.TAR.GZ` and `sample.ZIP`, a queue test where search hides the next file, or a keyboard focus test after correcting a line in **Multiple URLs**. Check for existing coverage first.
+
+## Working on Warp
+
+Start with a small experiment or regression test. Check [open pull requests](https://github.com/Kishu1105/Ethoria/pulls) before taking on a larger change. If there is no matching issue, [propose one](https://github.com/Kishu1105/Ethoria/issues/new/choose) with the phase number, what you want to change and how you will verify it.
+
+| Area | Starting point | Test idea |
+| --- | --- | --- |
+| Connection reuse | [Client](src/download/client.rs) and [loopback server](src/download/warp/loopback.rs) | Send several requests over a persistent connection, then repeat with a server that closes it. Count requests and sockets separately. |
+| Grouped requests | [Range validation](src/download/warp/probe.rs), [planner](src/download/warp/plan.rs) and [writer](src/download/warp/positional.rs) | End a response just before or after a 4 MiB boundary. Check that no incomplete range is marked durable. |
+| Scheduling | [Coordinator](src/download/warp/parallel.rs) and [continuous scheduling tests](src/download/warp/continuous_tests.rs) | Hold one reader while the other finishes work. Verify progress and cancellation with synchronization signals instead of timing guesses. |
+
+After [setting up a working copy](#set-up-a-working-copy), run the existing scheduler tests from the repository root.
+
+```powershell
+cargo test --locked continuous_tests
+```
+
+For a performance change, compare one variable at a time against the same baseline. Include the commit, Windows and Rust versions, release build settings, file size, server behavior and number of runs. Share a small before-and-after table with elapsed time, request and connection counts, CPU time, memory and the integrity result. Identify local loopback results clearly.
 
 ## Set up a working copy
 
@@ -53,6 +78,6 @@ Run `cargo fmt` if formatting needs correction. For documentation-only changes, 
 
 ## Open a pull request
 
-Review `git status` and the staged diff. Commit only related files, push the branch to your fork and open a pull request against `main`. Explain what changed, why and how you checked it. Link related issues and include sanitized screenshots for visual changes.
+Review `git status` and the staged diff. Commit only related files, push the branch to your fork and open a pull request against `main`. Explain what changed, why and how you checked it. Link related issues, mention the roadmap phase when applicable and include sanitized screenshots for visual changes. If your change completes a milestone, update the current and next steps in both [the roadmap](ROADMAP.md) and [Current focus](#current-focus).
 
 Contribute only material you can share under [AGPL-3.0-only](LICENSE). Discuss reuse before importing code or assets. Keep required copyright, warranty and license notices, identify modifications and dates, and record the exact origin, revision and affected files in [Acknowledgments](ACKNOWLEDGMENTS.md). Preserve Ethoria's independent branding.

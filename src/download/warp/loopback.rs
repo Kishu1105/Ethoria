@@ -20,6 +20,9 @@ use tokio::{
 
 const MIB: u64 = 1024 * 1024;
 const SIZE: u64 = 32 * MIB;
+const AFTER_TWO_RECEIPTS: [&str; 9] = [
+    "late200", "wrong", "missing", "changed", "length", "412", "416", "encoded", "extra",
+];
 
 #[derive(Default)]
 struct Counts {
@@ -29,6 +32,12 @@ struct Counts {
     probes: AtomicUsize,
     full: AtomicUsize,
     completed: Lock<Vec<u64>>,
+    started: Lock<Vec<u64>>,
+    parked: Notify,
+    release: Notify,
+    advance: Notify,
+    reassigned: Notify,
+    fourth: Notify,
     shared: Lock<Option<Instant>>,
 }
 
@@ -146,6 +155,17 @@ async fn respond(socket: TcpStream, size: u64, case: &str, state: Arc<Counts>) -
     } else {
         (0, size)
     };
+    // The representation-change cases must fail *after* two receipts
+    // are durable. With two slots, request four proves two prior commits.
+    // Hold request three's fault until then, regardless of completion order.
+    if ordinal == 4 {
+        state.fourth.notify_one();
+    }
+    if ordinal == 3 && AFTER_TWO_RECEIPTS.contains(&case) {
+        tokio::time::timeout(Duration::from_secs(10), state.fourth.notified())
+            .await
+            .unwrap();
+    }
     let damaged = ordinal >= 3;
     if (probe && matches!(case, "429" | "503" | "403"))
         || (damaged && matches!(case, "412" | "416"))
@@ -158,6 +178,7 @@ async fn respond(socket: TcpStream, size: u64, case: &str, state: Arc<Counts>) -
     let tag = match case {
         "weak" if probe => "ETag: W/\"v1\"\r\n",
         "missing" if damaged => "",
+        "replace-peer" if start == 8 * MIB => "ETag: \"v2\"\r\n",
         "changed" if damaged => "ETag: \"v2\"\r\n",
         _ => "ETag: \"v1\"\r\n",
     };
@@ -184,6 +205,50 @@ async fn respond(socket: TcpStream, size: u64, case: &str, state: Arc<Counts>) -
         let n = state.active.fetch_add(1, Ordering::SeqCst) + 1;
         state.peak.fetch_max(n, Ordering::SeqCst);
         live = Some(Live(state.clone()));
+    }
+    let mut truncate = false;
+    if ordinal > 0
+        && matches!(
+            case,
+            "hold-first"
+                | "hold-second"
+                | "hold-window"
+                | "replace-peer"
+                | "retry-peer"
+                | "cancel-peer"
+        )
+    {
+        let first_visit = {
+            let mut starts = state.started.lock().unwrap();
+            let first = !starts.contains(&start);
+            starts.push(start);
+            first
+        };
+        if first_visit {
+            let held = if case == "hold-second" { 4 * MIB } else { 0 };
+            if start == held {
+                state.parked.notify_one();
+                // Readiness alone can be stale from reading the headers.
+                // Wait for the release signal or an actual socket close.
+                let mut byte = [0];
+                tokio::select! {
+                    _ = state.release.notified() => {}
+                    _ = socket.peek(&mut byte) => return Ok(()),
+                }
+            } else if start < 8 * MIB {
+                state.parked.notified().await;
+            } else if start == 8 * MIB {
+                state.reassigned.notify_one();
+                if matches!(case, "hold-first" | "hold-second") {
+                    state.advance.notified().await;
+                }
+                if case == "cancel-peer" {
+                    socket.peek(&mut [0]).await?;
+                    return Ok(());
+                }
+                truncate = case == "retry-peer";
+            }
+        }
     }
     if case == "stall" && ordinal == 1 {
         sleep(Duration::from_millis(350)).await;
@@ -218,7 +283,9 @@ async fn respond(socket: TcpStream, size: u64, case: &str, state: Arc<Counts>) -
         }
         send(&socket, &buffer[..n]).await?;
         pos += n as u64;
-        if ordinal == 1 && pos >= start + 512 * 1024 && matches!(case, "reset" | "short") {
+        if pos >= start + 512 * 1024
+            && (truncate || (ordinal == 1 && matches!(case, "reset" | "short")))
+        {
             if case == "reset" {
                 socket.set_zero_linger()?;
             }
@@ -341,9 +408,7 @@ fn only_fresh_ineligibility_falls_back() {
 fn never_mix_representations_after_progress() {
     engine::transfer_runtime().unwrap().block_on(async {
         let expected = oracle(SIZE, None);
-        for case in [
-            "late200", "wrong", "missing", "changed", "length", "412", "416", "encoded", "extra",
-        ] {
+        for case in AFTER_TWO_RECEIPTS {
             let server = Server::start(SIZE, case).await;
             let dir = sandbox();
             let mut stats = Stats::default();
@@ -567,6 +632,9 @@ fn live_caps_and_normal_competition_share_one_file_turn() {
         bw.retire(&[1, 2]);
     });
 }
+
+#[path = "continuous_tests.rs"]
+mod continuous_tests;
 
 #[path = "measure.rs"]
 mod measure;

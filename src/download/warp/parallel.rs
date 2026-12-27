@@ -1,5 +1,5 @@
 //! Test-only network coordinator. The two scoped futures borrow one writer
-//! and one file-level bandwidth turn. No reader outlives the enclosing batch.
+//! and one file-level bandwidth turn. No reader outlives the transfer attempt.
 use super::super::super::probe::{Failure, Identity, Probe, Request};
 use super::{BLOCK, Command, Lease, Plan, Writer, tests::source};
 use crate::download::{
@@ -263,6 +263,52 @@ impl Session {
         Ok(())
     }
 
+    // A request occupies its slot through validation, sync and receipt commit.
+    // Only this coordinator leases work. Both pinned futures are dropped
+    // before the caller can drain or reissue anything, including on cancel.
+    async fn transfer(&self, w: &RefCell<Writer>, readers: usize) -> Result<()> {
+        let mut first = std::pin::pin!(None);
+        let mut second = std::pin::pin!(None);
+        loop {
+            // A full window can have no missing spans while its leading
+            // extent is in flight. Wait on the live slot until it advances.
+            {
+                let plan = &mut w.borrow_mut().plan;
+                if first.is_none()
+                    && let Some(lease) = plan.lease()
+                {
+                    first.set(Some(self.reader(w, lease)));
+                }
+                if readers == 2
+                    && second.is_none()
+                    && let Some(lease) = plan.lease()
+                {
+                    second.set(Some(self.reader(w, lease)));
+                }
+                if first.is_none() && second.is_none() {
+                    return if plan.complete() {
+                        Ok(())
+                    } else {
+                        Err(Error::Storage)
+                    };
+                }
+            }
+
+            // Only poll occupied slots. Refill just the completed slot on
+            // the next iteration without cancelling or restarting its peer.
+            tokio::select! {
+                result = async { first.as_mut().as_pin_mut().unwrap().await }, if first.is_some() => {
+                    result?;
+                    first.set(None);
+                }
+                result = async { second.as_mut().as_pin_mut().unwrap().await }, if second.is_some() => {
+                    result?;
+                    second.set(None);
+                }
+            }
+        }
+    }
+
     async fn drive(
         &self,
         w: &RefCell<Writer>,
@@ -271,33 +317,20 @@ impl Session {
         stats: &mut Stats,
     ) -> Result<()> {
         loop {
-            let (first, second) = {
-                let mut writer = w.borrow_mut();
-                if writer.plan.complete() {
-                    return Ok(());
-                }
-                let first = writer.plan.lease().ok_or(Error::Storage)?;
-                let second = if readers == 2 {
-                    writer.plan.lease()
-                } else {
-                    None
-                };
-                (first, second)
-            };
-            let result = if let Some(second) = second {
-                tokio::try_join!(self.reader(w, first), self.reader(w, second)).map(|_| ())
-            } else {
-                self.reader(w, first).await
-            };
-            match result {
-                Ok(()) => {}
+            match self.transfer(w, readers).await {
                 Err(Error::Retry(until)) => {
-                    // Both response futures have dropped. Invalidate unsealed
-                    // work before reissuing any interval. Retain durable peers.
-                    w.borrow_mut().abort_batch();
+                    // One retry budget for the file. Advance the generation
+                    // only after all unfinished leases have drained.
+                    {
+                        let mut writer = w.borrow_mut();
+                        writer.drain_unfinished();
+                        if !writer.plan.retry_attempt() {
+                            return Err(Error::Storage);
+                        }
+                    }
                     self.wait_retry(budget, until, stats).await?;
                 }
-                Err(e) => return Err(e),
+                result => return result,
             }
         }
     }
@@ -379,7 +412,7 @@ impl Session {
             stats.verify = start.elapsed();
             result.map(|_| ()).map_err(Error::from)
         });
-        writer.abort_batch();
+        writer.drain_unfinished();
         let shutdown = block_in_place(|| writer.shutdown());
         stats.durable = shutdown.progress.durable;
         stats.pending = shutdown.pending;
@@ -389,7 +422,7 @@ impl Session {
 }
 
 impl Writer {
-    fn abort_batch(&mut self) {
+    fn drain_unfinished(&mut self) {
         for reader in 0..self.readers.len() {
             self.drain(reader);
         }

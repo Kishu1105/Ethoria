@@ -306,12 +306,13 @@ pub(super) struct Flow {
     turn: Arc<Notify>,
 }
 impl Flow {
+    pub(super) fn unlimited(&self) -> bool {
+        !(self.pool.global.load(Ordering::Acquire) || self.limited.load(Ordering::Acquire))
+    }
+
     pub async fn take(&self, max: usize) -> usize {
         loop {
-            if max == 0
-                || !(self.pool.global.load(Ordering::Acquire)
-                    || self.limited.load(Ordering::Acquire))
-            {
+            if max == 0 || self.unlimited() {
                 return max;
             }
             let changed = self.pool.changed.notified();

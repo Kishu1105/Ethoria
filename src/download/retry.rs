@@ -149,6 +149,17 @@ impl Backoff {
             }
         }
     }
+    #[cfg(test)]
+    pub(super) fn diagnostic_retry(&self) -> Option<u64> {
+        if !self.transient {
+            return None;
+        }
+        if let Some((gate, _)) = &self.lease {
+            gate.until.fetch_max(self.until, Ordering::Release);
+        }
+        Some(self.until)
+    }
+
     pub fn exhausted(&self) -> bool {
         self.transient && self.attempts >= STEPS.len()
     }

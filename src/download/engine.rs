@@ -239,13 +239,46 @@ fn discard(saved: Option<Saved>, command: Discard) {
     let _ = command.done.send(status);
 }
 
-fn worker(mut queue: mpsc::Receiver<Job>, mut cleanup: mpsc::Receiver<Discard>) {
-    let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+pub(super) fn transfer_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(12)
         .enable_all()
         .build()
-    else {
+}
+
+// Run the real Normal path in a synthetic directory without a history writer.
+#[cfg(test)]
+pub(super) async fn diagnostic_normal(
+    client: &reqwest::Client,
+    request: Request,
+    id: u64,
+    flow: super::bandwidth::Flow,
+    hosts: super::retry::Hosts,
+) -> Result<String, &'static str> {
+    let mut snapshot = Snapshot::new(&request);
+    let (_stop, stop) = oneshot::channel();
+    let mut job = Job {
+        request,
+        id,
+        flow,
+        hosts,
+        host: watch::channel(String::new()).0,
+        grant: None,
+        replacement: None,
+        writer: None,
+        wake: Arc::default(),
+        events: watch::channel(snapshot.clone()).0,
+        stop,
+    };
+    match transfer::run(client, &mut job, &mut snapshot, &mut None).await? {
+        Status::Completed => Ok(snapshot.name),
+        _ => Err("Normal transfer did not complete"),
+    }
+}
+
+fn worker(mut queue: mpsc::Receiver<Job>, mut cleanup: mpsc::Receiver<Discard>) {
+    let Ok(runtime) = transfer_runtime() else {
         return;
     };
     runtime.block_on(async {

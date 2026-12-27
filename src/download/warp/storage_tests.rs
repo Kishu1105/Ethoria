@@ -10,7 +10,7 @@ use tempfile::TempDir;
 const NAME: &str = "synthetic.bin";
 const MIB: u64 = 1024 * 1024;
 
-fn sandbox() -> TempDir {
+pub(super) fn sandbox() -> TempDir {
     // The diagnostic run supplies an external directory. Ordinary cargo
     // tests remain portable and never open existing downloads.
     let base = std::env::var_os("ETHORIA_WARP_DIAGNOSTICS")
@@ -52,7 +52,7 @@ fn cmd(lease: &Lease, offset: u64, len: usize) -> Command {
 
 // Generate the same address-derived stream regardless of the request order.
 // A page marker distinguishes even distant pages with the same fill byte.
-fn source(mut offset: u64, mut dst: &mut [u8]) {
+pub(super) fn source(mut offset: u64, mut dst: &mut [u8]) {
     while !dst.is_empty() {
         let page = offset / 4096;
         let start = (offset % 4096) as usize;

@@ -352,5 +352,8 @@ impl Writer {
     }
 }
 
+#[path = "parallel.rs"]
+mod parallel;
+
 #[path = "storage_tests.rs"]
 mod tests;

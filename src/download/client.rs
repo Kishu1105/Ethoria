@@ -14,7 +14,7 @@ pub fn build() -> Result<Client, &'static str> {
         .map_err(|_| "Could not initialize HTTPS support.")
 }
 
-fn redirect(from: &Url, location: &str) -> Result<Url, &'static str> {
+pub(super) fn redirect(from: &Url, location: &str) -> Result<Url, &'static str> {
     let next = from
         .join(location)
         .map_err(|_| "Invalid redirect address.")?;

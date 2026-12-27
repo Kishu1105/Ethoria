@@ -1,0 +1,28 @@
+name: Feature request
+description: Suggest an improvement to Ethoria.
+title: "[Feature] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check the [roadmap](https://github.com/Kishu1105/Ethoria/blob/main/ROADMAP.md) and existing issues first.
+        Keep examples free of private links, file paths and personal data.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe where the current app gets in your way.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would a good result look like?
+      description: Explain how you would use the change.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or workarounds
+      description: Mention anything you already tried.

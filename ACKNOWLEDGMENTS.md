@@ -8,3 +8,13 @@ Ethoria contributors adapted portions of [FluxDown](https://github.com/zerx-lab/
 - [segment_coordinator.rs, lines 4678–4728](https://github.com/zerx-lab/FluxDown/blob/1711460e2e7c068256f0a237226eef92cdea1b24/native/engine/src/segment_coordinator.rs#L4678-L4728) supplied coverage checks adapted in `src/download/warp/plan.rs` for ordered, bounded windows without sorting or inclusive-end arithmetic.
 
 These adaptations are test-only and carry no warranty as provided in the license.
+
+## Dependencies and fonts
+
+The [manifest](Cargo.toml) and [lockfile](Cargo.lock) identify the libraries used to build Ethoria. Their authors retain their copyright and their own license terms. Ethoria uses egui through eframe, Tokio, Reqwest with Rustls, and rusqlite with bundled SQLite, among other dependencies.
+
+The Windows interface uses local Segoe UI fonts when available. Ethoria does not distribute Windows font files. The [egui default font package](https://crates.io/crates/epaint_default_fonts/0.38.1) supplies fallback fonts and icons. Its default set includes Hack (Source Foundry and earlier contributors, including Bitstream Vera), Ubuntu Light (Ubuntu Font Licence 1.0) and an icon subset derived from John Slegers' Emoji Icon Font (MIT). The package also contains optional emoji fonts. See its font directory for the copyright and license texts.
+
+## Redistributing builds
+
+Include the applicable third-party license texts, copyright statements and required notices for the exact build, including fonts, data files and native components. This summary does not replace those notices. When distributing a binary, also provide its matching Corresponding Source under the [GNU AGPL version 3](LICENSE). Keep the notices above with source distributions.

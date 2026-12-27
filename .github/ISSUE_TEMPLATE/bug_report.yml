@@ -1,0 +1,43 @@
+name: Bug report
+description: Report a reproducible problem in Ethoria.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For vulnerabilities, follow the [security policy](https://github.com/Kishu1105/Ethoria/security/policy).
+        Use synthetic examples. Remove personal paths, private links and tokens. Do not upload history databases.
+  - type: input
+    id: version
+    attributes:
+      label: Ethoria version or commit
+      description: Check Settings or run git rev-parse --short HEAD in your checkout.
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version and display scaling
+      placeholder: Windows 11 x64, 125% scaling
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include the relevant queue, speed or theme settings.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: What happened instead?
+      description: Include the exact error if you can share it safely.
+    validations:
+      required: true

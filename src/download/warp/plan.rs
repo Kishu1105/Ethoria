@@ -18,6 +18,7 @@ pub(super) struct Lease {
     attempt: u64,
     id: u64,
     pub(super) span: Span,
+    request_end: u64,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub(super) struct Progress {
 enum Phase {
     Missing,
     AwaitingHeaders,
+    Reserved,
     Reading(Body),
     CleanEof,
     Draining,
@@ -55,7 +57,9 @@ impl Slot {
 
     // Waiting for a receipt uses a window slot but no network reader.
     fn needs_reader(&self) -> bool {
-        self.active() && !(matches!(self.phase, Phase::CleanEof) && self.written == self.span.end)
+        self.active()
+            && !matches!(self.phase, Phase::Reserved)
+            && !(matches!(self.phase, Phase::CleanEof) && self.written == self.span.end)
     }
 
     fn active(&self) -> bool {
@@ -154,7 +158,48 @@ impl Plan {
             attempt: self.attempt,
             id: slot.id,
             span: slot.span,
+            request_end: slot.span.end,
         })
+    }
+
+    // Only the head consumes a reader. Reserve adjacent missing slots in
+    // the existing window under the same attempt and request ID.
+    fn reserve(&mut self, count: usize) -> Option<Lease> {
+        let mut head = self.lease()?;
+        // After a cut or size rejection, retry individual missing extents.
+        if self.attempt == 1 && count > 1 {
+            let start = self.index(&head)? + 1;
+            for slot in self.window.iter_mut().skip(start).take(count.min(4) - 1) {
+                if !matches!(slot.phase, Phase::Missing) || slot.span.start != head.request_end {
+                    break;
+                }
+                slot.phase = Phase::Reserved;
+                slot.id = head.id;
+                head.request_end = slot.span.end;
+            }
+        }
+        Some(head)
+    }
+
+    // Only a synced predecessor may hand its HTTP stream to the next
+    // reserved extent. The window may have advanced during the sync.
+    fn advance(&mut self, lease: &mut Lease) -> Result<(), Failure> {
+        let start = lease.span.end;
+        let end = start.saturating_add(self.extent).min(self.pin.total);
+        if start >= end || end > lease.request_end {
+            return Err(Failure::RecoveryRequired);
+        }
+        let mut next = lease.clone();
+        next.span = Span { start, end };
+        let i = self.index(&next).ok_or(Failure::RecoveryRequired)?;
+        if !matches!(self.window[i].phase, Phase::Reserved)
+            || (i > 0 && !matches!(self.window[i - 1].phase, Phase::Durable))
+        {
+            return Err(Failure::RecoveryRequired);
+        }
+        self.window[i].phase = Phase::Reading(Body::new(next.span));
+        *lease = next;
+        Ok(())
     }
 
     fn index(&self, lease: &Lease) -> Option<usize> {
@@ -182,9 +227,15 @@ impl Plan {
         if !matches!(slot.phase, Phase::AwaitingHeaders) {
             return Err(Failure::RecoveryRequired);
         }
-        match Body::accept(&self.pin, slot.span, url, status, h) {
-            Ok(body) => {
-                slot.phase = Phase::Reading(body);
+        let request = Span {
+            start: slot.span.start,
+            end: lease.request_end,
+        };
+        match Body::accept(&self.pin, request, url, status, h) {
+            Ok(_) => {
+                // Headers describe the whole response. Each writer receipt
+                // must independently account for exactly one extent.
+                slot.phase = Phase::Reading(Body::new(slot.span));
                 Ok(())
             }
             Err(reason) => {

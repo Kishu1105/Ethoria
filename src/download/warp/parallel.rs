@@ -80,6 +80,20 @@ struct Stats {
     buffers: usize,
 }
 
+// Choose once from the existing probe. A slow probe is only a hint:
+// connection setup can also dominate it. Never count backoff as latency.
+// Leave at least eight assignments so a slow reader cannot own half a file.
+fn request_extents(total: u64, probe: Duration, retries: usize) -> usize {
+    if retries != 0 || probe < Duration::from_millis(50) {
+        return 1;
+    }
+    match total / super::EXTENT {
+        0..=15 => 1,
+        16..=31 => 2,
+        _ => 4,
+    }
+}
+
 struct Session {
     client: Client,
     admission: Admission,
@@ -87,6 +101,8 @@ struct Session {
     turn: Mutex<()>,
     id: u64,
     url: Url,
+    width: Option<usize>,
+    window_opened: Notify,
     timeout: Duration,
     cancel: Arc<Notify>,
     charged: Cell<u64>,
@@ -112,6 +128,8 @@ impl Session {
             url,
             flow,
             turn: Mutex::new(()),
+            width: None,
+            window_opened: Notify::new(),
             timeout: Duration::from_secs(30),
             cancel: Arc::default(),
             charged: Cell::new(0),
@@ -194,13 +212,24 @@ impl Session {
         probe.finish(true).map_err(Error::Protocol)
     }
 
-    async fn reader(&self, writer: &RefCell<Writer>, lease: Lease) -> Result<()> {
-        let span = lease.span;
+    async fn reader(&self, writer: &RefCell<Writer>, mut lease: Lease) -> Result<()> {
+        let span = super::Span {
+            start: lease.span.start,
+            end: lease.request_end,
+        };
         let mut stream = self
             .open(Some(&lease.pin), Request::Pinned(&lease.pin, span))
             .await?;
         let resp = &mut stream.response;
-        let reader = {
+        // A size rejection can be retried as individual pinned ranges.
+        // Never reinterpret a validator failure or a malformed 206.
+        if span.end > lease.span.end
+            && resp.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE
+            && !resp.headers().contains_key(header::RETRY_AFTER)
+        {
+            return Err(Error::Retry(0));
+        }
+        let mut reader = {
             let mut w = writer.borrow_mut();
             w.plan
                 .begin(&lease, resp.url(), resp.status(), resp.headers())
@@ -221,14 +250,17 @@ impl Session {
             }
             let mut bytes = &frame[..];
             while !bytes.is_empty() {
-                let n = bytes.len().min(BLOCK - filled);
+                let n = bytes
+                    .len()
+                    .min(BLOCK - filled)
+                    .min((lease.span.end - offset) as usize - filled);
                 let mut w = writer.borrow_mut();
                 // A synchronous flush before reuse provides backpressure.
                 // This slot is empty at entry and never survives an issued write.
                 w.blocks[reader][0].bytes[filled..filled + n].copy_from_slice(&bytes[..n]);
                 filled += n;
                 bytes = &bytes[n..];
-                if filled == BLOCK || offset + filled as u64 == span.end {
+                if filled == BLOCK || offset + filled as u64 == lease.span.end {
                     let cmd = Command {
                         download: self.id,
                         lease: lease.clone(),
@@ -239,6 +271,23 @@ impl Session {
                     block_in_place(|| w.flush(reader))?;
                     offset += filled as u64;
                     filled = 0;
+                    // Sync full interior extents even if the next read
+                    // fails. Keep the final receipt pending until clean EOF.
+                    if offset == lease.span.end && offset < span.end {
+                        // If the peer exhausted the window, even a single
+                        // interior receipt can expose new work for it.
+                        let waiting = w.plan.frontier == lease.span.start
+                            && w.plan.window.back().is_some_and(|last| {
+                                last.span.end < lease.pin.total
+                                    && matches!(last.phase, super::super::Phase::Durable)
+                            });
+                        block_in_place(|| w.seal(reader))?;
+                        if waiting {
+                            self.window_opened.notify_one();
+                        }
+                        w.plan.advance(&mut lease).map_err(Error::Protocol)?;
+                        reader = w.attach(lease.clone())?;
+                    }
                 }
             }
         }
@@ -275,13 +324,13 @@ impl Session {
             {
                 let plan = &mut w.borrow_mut().plan;
                 if first.is_none()
-                    && let Some(lease) = plan.lease()
+                    && let Some(lease) = plan.reserve(self.width.unwrap_or(1))
                 {
                     first.set(Some(self.reader(w, lease)));
                 }
                 if readers == 2
                     && second.is_none()
-                    && let Some(lease) = plan.lease()
+                    && let Some(lease) = plan.reserve(self.width.unwrap_or(1))
                 {
                     second.set(Some(self.reader(w, lease)));
                 }
@@ -297,6 +346,7 @@ impl Session {
             // Only poll occupied slots. Refill just the completed slot on
             // the next iteration without cancelling or restarting its peer.
             tokio::select! {
+                _ = self.window_opened.notified(), if readers == 2 && (first.is_none() || second.is_none()) => {}
                 result = async { first.as_mut().as_pin_mut().unwrap().await }, if first.is_some() => {
                     result?;
                     first.set(None);
@@ -336,7 +386,7 @@ impl Session {
     }
 
     async fn run(
-        self,
+        mut self,
         directory: &Path,
         readers: usize,
         expected: [u8; 32],
@@ -393,6 +443,9 @@ impl Session {
             stats.payload = self.charged.get() + stats.durable;
             return Ok(());
         };
+        // A fixture can explicitly force a width to isolate transport costs.
+        self.width
+            .get_or_insert_with(|| request_extents(pin.total, stats.probe, stats.retries));
         let plan = Plan::new(pin, 1).ok_or(Error::Storage)?;
         let writer = RefCell::new(block_in_place(|| {
             Writer::create(self.id, directory, NAME, plan)

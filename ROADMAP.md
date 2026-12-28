@@ -2,9 +2,9 @@
 
 **Current phase · 5C — Warp performance and efficiency**
 
-**Completed · [5C.1 — Continuous scheduling](https://github.com/Kishu1105/Ethoria/commit/89803ba028dc6985435b15abb0b96e6c1adbbc53)**
+**Latest completed · [5C.2 — HTTP connection reuse and conditional grouping](#phase-5c2)**
 
-**Next · [5C.2 — HTTP connection reuse and fewer requests](#phase-5c2)**
+**Next · [5C.3 — CPU, storage and memory optimization](#phase-5c3)**
 
 Ethoria is a **pre-alpha Windows download manager**. Use **Normal** for downloads in the desktop app. **Warp** is a test-only prototype. The selector is a preview. Completing an engine milestone does not enable Warp in the app.
 
@@ -40,25 +40,32 @@ See the [download guide](docs/downloads.md) for everyday use and limitations.
 
 ### Phase 5C.1 — Continuous scheduling · Complete
 
-Previously, Warp waited for both readers to finish a pair of ranges. Now a free reader can request the next available range while its partner is still working. The scheduler allows two readers and tracks at most 32 pieces of the file at once. The [regression tests](src/download/warp/continuous_tests.rs) cover a slow first range, reassignment, cancellation, retries and changes to the remote file.
-
-One question remains open. In local tests with a 5 MB/s limit per connection, CPU time per GiB increased in five of six pairs. We want a longer, matched-speed comparison before drawing conclusions about the cause.
+[Phase 5C.1](https://github.com/Kishu1105/Ethoria/commit/89803ba028dc6985435b15abb0b96e6c1adbbc53) introduced independent scheduling. A free reader can request the next available range while its partner is still working. The scheduler allows two readers and tracks at most 32 pieces of the file at once. The [regression tests](src/download/warp/continuous_tests.rs) cover a slow first range, reassignment, cancellation, retries and changes to the remote file.
 
 ### Phase 5C.2
 
-**Next up — reuse HTTP connections and reduce request count.** A connection can carry several requests. We need to measure the two costs separately.
+**Complete · HTTP connection reuse and conditional grouping**
 
-1. **Measure connection reuse.** Compare the current client with a test configuration that can keep two idle connections per host. Keep request size fixed for this experiment.
-2. **Group adjacent ranges.** Compare 4, 8 and 16 MiB requests while keeping a separate integrity check for every 4 MiB. Stream into the existing buffers. Include short final ranges and responses that end early.
-3. **Check the trade-off.** Repeat the slow-reader test. Larger requests may leave one reader waiting or force a retry to transfer more data. Count those bytes and measure cancellation time alongside speed.
+The test-only Warp client can keep two idle connections per host, one for each reader. When the server keeps a connection open, a reader can reuse it for another request. Normal keeps its existing limit of one idle connection per host.
 
-For a 512 MiB file, the current approach needs 128 data requests and one discovery request. A 16 MiB span could bring that to **32 data requests plus one probe** on an uninterrupted transfer. This is a target to test. Fewer requests alone are insufficient if completion time, CPU use or recovery gets worse.
+Warp uses the first one-byte probe to choose a request size once per file. On fast connections, small requests let a free reader take more work sooner. Larger requests slowed some local transfers and could leave one reader waiting for a slow partner. When each response takes longer to start, grouping adjacent ranges cuts the number of times a reader must wait for a response.
 
-**A useful first test**
+| Probe and file size | Maximum per request |
+| --- | --- |
+| Probe took less than 50 ms or needed a retry | 4 MiB |
+| First probe took at least 50 ms, file 32 to under 64 MiB | 4 MiB |
+| First probe took at least 50 ms, file 64 to under 128 MiB | 8 MiB |
+| First probe took at least 50 ms, file at least 128 MiB | 16 MiB |
 
-Start with the [HTTP client](src/download/client.rs), [coordinator](src/download/warp/parallel.rs) or [local test server](src/download/warp/loopback.rs). Count requests and accepted connections separately so both experiments can use the same test.
+Grouping remains experimental. **The 50 ms threshold needs more testing.** Opening a new connection can make the probe slow even when later requests are fast.
 
-### Phase 5C.3 — CPU, storage and memory
+Warp uses this strategy only for eligible files of at least 32 MiB. Each reader streams into bounded buffers. Warp still checks and syncs each 4 MiB piece separately, including a shorter final piece. After an interruption, it retries missing pieces individually and checks that the remote file is unchanged. The last piece of a response waits for a clean end, and a final SHA-256 check covers the file. The [grouped request tests](src/download/warp/group_tests.rs) exercise these safeguards. Recovery across app restarts remains planned for [Phase 5D](#phase-5d).
+
+### Phase 5C.3
+
+**Next · CPU, storage and memory optimization**
+
+CPU cost varied under bandwidth limits. We need longer comparisons at matched speeds to understand where the time goes.
 
 - Measure CPU seconds per verified GiB at matched transfer rates. Profile network wakeups, hashing, file writes, synchronization and final verification separately.
 - Test whether a slow write blocks the other reader. Keep the writer bounded and preserve exclusive file ownership.
@@ -119,5 +126,7 @@ Normal remains the default. Enabling Warp requires a separate review of the meas
 | 5A–5A.1 | Warp architecture, licensing and source reuse review |
 | 5B.1–5B.3 | HTTP range checks, bounded planning, positional writes, integrity checks and a two-reader prototype |
 | 5B.4–5B.5 | Contributor documentation, public roadmap and source launch |
+| 5C.1 | Continuous scheduling for two independent readers |
+| [5C.2](#phase-5c2) | HTTP connection reuse and conditional grouping of adjacent ranges |
 
 See [Contributing](CONTRIBUTING.md) to propose a change. Use the [security policy](SECURITY.md) for private vulnerability reports.

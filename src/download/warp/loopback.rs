@@ -26,6 +26,8 @@ const AFTER_TWO_RECEIPTS: [&str; 9] = [
 
 #[derive(Default)]
 struct Counts {
+    accepted: AtomicUsize,
+    ranges: Lock<Vec<(u64, u64)>>,
     active: AtomicUsize,
     peak: AtomicUsize,
     data: AtomicUsize,
@@ -77,11 +79,16 @@ impl Server {
                     result=tasks.join_next(), if !tasks.is_empty()=>{result.unwrap().unwrap();}
                     socket=listener.accept(), if tasks.len()<16=>{
                         let (socket,_)=socket.unwrap();
+                        state.accepted.fetch_add(1, Ordering::SeqCst);
                         let shared=state.clone();
                         let case=case.clone();
                         tasks.spawn(async move {
                             // Fault and cancellation scenarios intentionally close sockets.
-                            let _=respond(socket,size,&case,shared).await;
+                            while respond(&socket,size,&case,shared.clone()).await.is_ok() {
+                                if !case.starts_with("keep") || !matches!(socket.peek(&mut [0]).await, Ok(1)) {
+                                    break;
+                                }
+                            }
                         });
                     }
                 }
@@ -108,7 +115,7 @@ async fn send(socket: &TcpStream, mut bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-async fn respond(socket: TcpStream, size: u64, case: &str, state: Arc<Counts>) -> io::Result<()> {
+async fn respond(socket: &TcpStream, size: u64, case: &str, state: Arc<Counts>) -> io::Result<()> {
     let mut request = [0; 8192];
     let mut len = 0;
     while !request[..len].ends_with(b"\r\n\r\n") {
@@ -129,14 +136,14 @@ async fn respond(socket: TcpStream, size: u64, case: &str, state: Arc<Counts>) -
         )
     };
     if case == "redirect" && text.starts_with("get /fixture ") {
-        return send(&socket,b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        return send(socket,b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
     }
     let range = text.lines().find_map(|s| s.strip_prefix("range: bytes="));
     let probe = range == Some("0-0");
     let mut live = None;
     let mut ordinal = 0;
     if !text.contains("accept-encoding: identity\r\n") {
-        return send(&socket, fail(400).as_bytes()).await;
+        return send(socket, fail(400).as_bytes()).await;
     }
     if probe {
         state.probes.fetch_add(1, Ordering::SeqCst);
@@ -144,7 +151,7 @@ async fn respond(socket: TcpStream, size: u64, case: &str, state: Arc<Counts>) -
         state.full.fetch_add(1, Ordering::SeqCst);
     } else {
         if !text.contains("if-match: \"v1\"\r\n") {
-            return send(&socket, fail(412).as_bytes()).await;
+            return send(socket, fail(412).as_bytes()).await;
         }
         ordinal = state.data.fetch_add(1, Ordering::SeqCst) + 1;
     }
@@ -155,6 +162,16 @@ async fn respond(socket: TcpStream, size: u64, case: &str, state: Arc<Counts>) -
     } else {
         (0, size)
     };
+    if ordinal > 0 {
+        state.ranges.lock().unwrap().push((start, end));
+        if case == "reject-group" && end - start > 4 * MIB {
+            return send(
+                socket,
+                b"HTTP/1.1 413 Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await;
+        }
+    }
     // The representation-change cases must fail *after* two receipts
     // are durable. With two slots, request four proves two prior commits.
     // Hold request three's fault until then, regardless of completion order.
@@ -166,24 +183,29 @@ async fn respond(socket: TcpStream, size: u64, case: &str, state: Arc<Counts>) -
             .await
             .unwrap();
     }
-    let damaged = ordinal >= 3;
+    let damaged = ordinal >= 3 || (ordinal > 0 && case.starts_with("invalid-"));
     if (probe && matches!(case, "429" | "503" | "403"))
         || (damaged && matches!(case, "412" | "416"))
     {
-        return send(&socket, fail(case.parse::<u16>().unwrap()).as_bytes()).await;
+        return send(socket, fail(case.parse::<u16>().unwrap()).as_bytes()).await;
     }
     if damaged && case == "late200" {
-        return send(&socket, fail(200).as_bytes()).await;
+        return send(socket, fail(200).as_bytes()).await;
     }
     let tag = match case {
         "weak" if probe => "ETag: W/\"v1\"\r\n",
         "missing" if damaged => "",
         "replace-peer" if start == 8 * MIB => "ETag: \"v2\"\r\n",
+        "keep-changed" if ordinal > 1 => "ETag: \"v2\"\r\n",
         "changed" if damaged => "ETag: \"v2\"\r\n",
         _ => "ETag: \"v1\"\r\n",
     };
     let mut headers = if ranged {
-        let lo = start + u64::from((damaged && case == "wrong") || (probe && case == "bad-probe"));
+        let lo = start
+            + u64::from(
+                (damaged && matches!(case, "wrong" | "invalid-range"))
+                    || (probe && case == "bad-probe"),
+            );
         let total = size + u64::from(damaged && case == "length");
         format!(
             "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {lo}-{}/{total}\r\n",
@@ -195,12 +217,20 @@ async fn respond(socket: TcpStream, size: u64, case: &str, state: Arc<Counts>) -
     if damaged && case == "encoded" {
         headers.push_str("Content-Encoding: gzip\r\n");
     }
-    let oversize = damaged && case == "extra";
+    let oversize = damaged && matches!(case, "extra" | "invalid-extra");
     if !oversize {
-        headers.push_str(&format!("Content-Length: {}\r\n", end - start));
+        headers.push_str(&format!(
+            "Content-Length: {}\r\n",
+            end - start + u64::from(damaged && case == "invalid-length")
+        ));
     }
-    headers.push_str(&format!("{tag}Connection: close\r\n\r\n"));
-    send(&socket, headers.as_bytes()).await?;
+    let connection = if case.starts_with("keep") {
+        "keep-alive"
+    } else {
+        "close"
+    };
+    headers.push_str(&format!("{tag}Connection: {connection}\r\n\r\n"));
+    send(socket, headers.as_bytes()).await?;
     if !probe {
         let n = state.active.fetch_add(1, Ordering::SeqCst) + 1;
         state.peak.fetch_max(n, Ordering::SeqCst);
@@ -210,7 +240,8 @@ async fn respond(socket: TcpStream, size: u64, case: &str, state: Arc<Counts>) -
     if ordinal > 0
         && matches!(
             case,
-            "hold-first"
+            "group-window"
+                | "hold-first"
                 | "hold-second"
                 | "hold-window"
                 | "replace-peer"
@@ -235,6 +266,8 @@ async fn respond(socket: TcpStream, size: u64, case: &str, state: Arc<Counts>) -
                     _ = state.release.notified() => {}
                     _ = socket.peek(&mut byte) => return Ok(()),
                 }
+            } else if case == "group-window" && start == 128 * MIB {
+                state.advance.notify_one();
             } else if start < 8 * MIB {
                 state.parked.notified().await;
             } else if start == 8 * MIB {
@@ -281,8 +314,22 @@ async fn respond(socket: TcpStream, size: u64, case: &str, state: Arc<Counts>) -
             };
             tokio::time::sleep_until(deadline.into()).await;
         }
-        send(&socket, &buffer[..n]).await?;
+        send(socket, &buffer[..n]).await?;
         pos += n as u64;
+        if case == "group-cancel" && pos == start + 4 * MIB + BLOCK as u64 {
+            socket.peek(&mut [0]).await?;
+            return Ok(());
+        }
+        if case == "group-window" && !probe && start == 0 && pos == 4 * MIB {
+            // Extent 32 must be requested before we send the rest of group zero.
+            state.advance.notified().await;
+        }
+        if ordinal == 1 && matches!(case, "keep-cut" | "keep-boundary" | "keep-changed") {
+            let extra = if case == "keep-cut" { 512 * 1024 } else { 0 };
+            if pos == start + 4 * MIB + extra {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
         if pos >= start + 512 * 1024
             && (truncate || (ordinal == 1 && matches!(case, "reset" | "short")))
         {
@@ -293,7 +340,7 @@ async fn respond(socket: TcpStream, size: u64, case: &str, state: Arc<Counts>) -
         }
     }
     if oversize {
-        send(&socket, b"x").await?;
+        send(socket, b"x").await?;
     }
     if live.is_some() {
         state.completed.lock().unwrap().push(start);
@@ -329,7 +376,7 @@ fn fixture(url: Url) -> Session {
         1,
         Bandwidth::default().flow(1, Priority::Normal),
         Admission::default(),
-        client::build().unwrap(),
+        client::build_with_pool(2).unwrap(),
     )
 }
 
@@ -366,7 +413,9 @@ fn synthetic_sizes_and_actual_overlap() {
             (512 * MIB, "free"),
         ] {
             let server = Server::start(size, case).await;
-            let (stats, elapsed) = success(fixture(server.url.clone()), size, 2).await;
+            let mut s = fixture(server.url.clone());
+            s.width = Some(1); // Exercise the single-extent strategy at every size.
+            let (stats, elapsed) = success(s, size, 2).await;
             let c = &server.counts;
             let peak = c.peak.load(Ordering::SeqCst);
             assert_eq!(c.probes.load(Ordering::SeqCst), 1);
@@ -580,61 +629,74 @@ fn live_caps_and_normal_competition_share_one_file_turn() {
             // minimum disk or CPU speed on a loaded CI machine.
             assert!(mbps <= 16.8);
         }
-        let server = Server::start(SIZE, "free").await;
-        bw.set(0, Limit::stored(12_000_000));
-        bw.set(1, Limit::stored(1_000_000));
-        let warp = Session::new(
-            server.url.clone(),
-            1,
-            bw.flow(1, Priority::High),
-            admission.clone(),
-            client.clone(),
-        );
-        let normal = Session::new(
-            server.url.clone(),
-            2,
-            bw.flow(2, Priority::Low),
-            admission.clone(),
-            client,
-        );
-        let change = async {
-            sleep(Duration::from_millis(300)).await;
-            bw.set(1, Limit::Unlimited);
-            bw.set(0, Limit::stored(20_000_000));
-        };
-        // Keep both the oracle and the final byte comparisons outside the
-        // competition. Neither file should block the other during test setup.
-        let expected = oracle(SIZE, None);
-        let timed = |s: Session, readers| async move {
-            let dir = sandbox();
-            let mut stats = Stats::default();
-            let start = Instant::now();
-            s.run(dir.path(), readers, expected, &mut stats)
-                .await
-                .unwrap();
-            assert_eq!(stats.readers, readers);
-            assert_eq!(stats.pending, 0);
-            (dir, start.elapsed())
-        };
-        let ((wd, a), (nd, b), _) = tokio::join!(timed(warp, 2), timed(normal, 0), change);
-        assert_eq!(
-            oracle(SIZE, Some(&wd.path().join("fixture.bin.part"))),
-            expected
-        );
-        assert_eq!(oracle(SIZE, Some(&nd.path().join(NAME))), expected);
-        wd.close().unwrap();
-        nd.close().unwrap();
-        let peak = server.counts.peak.load(Ordering::SeqCst);
-        eprintln!("MIXED high={a:?} low={b:?} peak={peak}");
-        assert_eq!(peak, 3);
-        assert!(a < b);
-        assert_eq!(admission.global.available_permits(), 16);
-        bw.retire(&[1, 2]);
+        competing_files(bw, admission, client, None).await;
     });
+}
+
+async fn competing_files(
+    mut bw: Bandwidth,
+    admission: Admission,
+    client: Client,
+    width: Option<usize>,
+) {
+    let server = Server::start(SIZE, "free").await;
+    bw.set(0, Limit::stored(12_000_000));
+    bw.set(1, Limit::stored(1_000_000));
+    let mut warp = Session::new(
+        server.url.clone(),
+        1,
+        bw.flow(1, Priority::High),
+        admission.clone(),
+        client.clone(),
+    );
+    warp.width = width;
+    let normal = Session::new(
+        server.url.clone(),
+        2,
+        bw.flow(2, Priority::Low),
+        admission.clone(),
+        client,
+    );
+    let change = async {
+        sleep(Duration::from_millis(300)).await;
+        bw.set(1, Limit::Unlimited);
+        bw.set(0, Limit::stored(20_000_000));
+    };
+    // Keep both the oracle and the final byte comparisons outside the
+    // competition. Neither file should block the other during test setup.
+    let expected = oracle(SIZE, None);
+    let timed = |s: Session, readers| async move {
+        let dir = sandbox();
+        let mut stats = Stats::default();
+        let start = Instant::now();
+        s.run(dir.path(), readers, expected, &mut stats)
+            .await
+            .unwrap();
+        assert_eq!(stats.readers, readers);
+        assert_eq!(stats.pending, 0);
+        (dir, start.elapsed())
+    };
+    let ((wd, a), (nd, b), _) = tokio::join!(timed(warp, 2), timed(normal, 0), change);
+    assert_eq!(
+        oracle(SIZE, Some(&wd.path().join("fixture.bin.part"))),
+        expected
+    );
+    assert_eq!(oracle(SIZE, Some(&nd.path().join(NAME))), expected);
+    wd.close().unwrap();
+    nd.close().unwrap();
+    let peak = server.counts.peak.load(Ordering::SeqCst);
+    eprintln!("MIXED high={a:?} low={b:?} peak={peak}");
+    assert_eq!(peak, 3);
+    assert!(a < b);
+    assert_eq!(admission.global.available_permits(), 16);
+    bw.retire(&[1, 2]);
 }
 
 #[path = "continuous_tests.rs"]
 mod continuous_tests;
+
+#[path = "group_tests.rs"]
+mod group_tests;
 
 #[path = "measure.rs"]
 mod measure;

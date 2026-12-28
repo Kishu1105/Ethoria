@@ -199,7 +199,7 @@ pub(super) struct Body {
 }
 
 impl Body {
-    fn new(span: Span) -> Self {
+    pub(super) fn new(span: Span) -> Self {
         Self {
             next: span.start,
             end: span.end,

@@ -67,7 +67,8 @@ fn full_receipt_window_waits_then_resumes_across_a_short_tail() {
         let size = (WINDOW as u64 + 2) * EXTENT + 37;
         let server = Server::start(size, "hold-window").await;
         let c = &server.counts;
-        let s = fixture(server.url.clone());
+        let mut s = fixture(server.url.clone());
+        s.width = Some(1); // Hold one extent behind 31 single-extent receipts.
         let dir = sandbox();
         let pin = s.probe().await.unwrap();
         let plan = Plan::new(pin, 1).unwrap();

@@ -3,13 +3,17 @@ use reqwest::{Client, Response, StatusCode, Url, header};
 use std::{error::Error, time::Duration};
 
 pub fn build() -> Result<Client, &'static str> {
+    build_with_pool(1)
+}
+
+pub(super) fn build_with_pool(idle: usize) -> Result<Client, &'static str> {
     Client::builder()
         .user_agent(concat!("Ethoria/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
-        .pool_max_idle_per_host(1)
+        .pool_max_idle_per_host(idle)
         .build()
         .map_err(|_| "Could not initialize HTTPS support.")
 }

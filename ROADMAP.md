@@ -2,9 +2,9 @@
 
 **Current phase · 5C — Warp performance and efficiency**
 
-**Latest completed · [5C.2 — HTTP connection reuse and conditional grouping](#phase-5c2)**
+**Latest completed · [5C.3 — Parallel integrity verification](#phase-5c3)**
 
-**Next · [5C.3 — CPU, storage and memory optimization](#phase-5c3)**
+**Next · [5C.4A — Adaptive request sizing](#phase-5c4a)**
 
 Ethoria is a **pre-alpha Windows download manager**. Use **Normal** for downloads in the desktop app. **Warp** is a test-only prototype. The selector is a preview. Completing an engine milestone does not enable Warp in the app.
 
@@ -63,21 +63,38 @@ Warp uses this strategy only for eligible files of at least 32 MiB. Each reader 
 
 ### Phase 5C.3
 
-**Next · CPU, storage and memory optimization**
+**Complete · Parallel integrity verification**
 
-CPU cost varied under bandwidth limits. We need longer comparisons at matched speeds to understand where the time goes.
+Warp rereads the finished file once. While one thread rebuilds an ordered record from the hashes of 4 MiB pieces, a temporary worker calculates the ordinary SHA-256 of the entire file in byte order. Warp compares the rebuilt record with the one saved during the transfer. These independent checks share two [reusable writer buffers](src/download/warp/positional.rs). A buffer is available for reuse only after both checks have read it.
 
-- Measure CPU seconds per verified GiB at matched transfer rates. Profile network wakeups, hashing, file writes, synchronization and final verification separately.
-- Test whether a slow write blocks the other reader. Keep the writer bounded and preserve exclusive file ownership.
-- Compare Windows working set and private bytes separately. Repeat transfers and cleanup to check for retained buffers, tasks and handles.
+In controlled local tests, [parallel verification](src/download/warp/integrity.rs) finished sooner but used more CPU time per verified GiB. The benefit on systems with fewer cores or competing downloads still needs testing.
 
-Keep changes that reduce measured overhead while preserving integrity checks and responsiveness.
+### Phase 5C.4
 
-### Phase 5C.4 — Adaptive connections
+**Planned · Adaptive connections and resource use**
 
-- Start with a single reader and try a second only when enough work remains to offset connection setup. Use useful bytes written per second to decide whether to keep it.
-- Simulate shared bandwidth caps, slow responses, server cooldowns and several files competing for the same host. Give each file one share of bandwidth regardless of reader count.
-- Evaluate a third reader only after the two-reader policy is reliable. The current prototype stays at two. Respect host and global request limits, including probes and retries.
+#### Phase 5C.4A
+
+**Next · Adaptive request sizing**
+
+- Separate the time to open a connection from recurring delays before each response. Use timing from requests already in progress to avoid extra probes.
+- Evaluate when to switch between 4, 8 and 16 MiB requests. Keep verifying each 4 MiB piece independently, including a shorter final piece.
+- Test uneven reader speeds and reduce the risk of a large, slow final range keeping the other reader idle.
+
+#### Phase 5C.4B
+
+**Planned · Intelligent reader scaling**
+
+- Compare one reader with two. Add or remove a reader based on useful throughput, remaining work and available resources. Investigate a third only if measurements justify it. The current ceiling is two.
+- Respect global and per-host request limits, including probes and retries. Preserve bandwidth limits and one share per file regardless of reader count.
+
+#### Phase 5C.4C
+
+**Planned · Resource-aware optimization and stabilization**
+
+- Compare serial and parallel verification under load on systems with fewer cores. Test competing downloads under shared bandwidth and resource limits.
+- Identify which Windows handles remain open after cleanup and why. Their count stabilized in local tests, but their types remain unknown.
+- Measure file ownership checks and look for ways to reduce their cost while preserving every filesystem protection.
 
 ### Phase 5C.5 — Comparative benchmarks
 
@@ -128,5 +145,6 @@ Normal remains the default. Enabling Warp requires a separate review of the meas
 | 5B.4–5B.5 | Contributor documentation, public roadmap and source launch |
 | 5C.1 | Continuous scheduling for two independent readers |
 | [5C.2](#phase-5c2) | HTTP connection reuse and conditional grouping of adjacent ranges |
+| [5C.3](#phase-5c3) | Independent piece and whole-file checks in one final reread using bounded buffers |
 
 See [Contributing](CONTRIBUTING.md) to propose a change. Use the [security policy](SECURITY.md) for private vulnerability reports.

@@ -4,7 +4,7 @@ Start small. A clear bug report, a better explanation of a confusing control or 
 
 ## Current focus
 
-Our current focus is **[Phase 5C.3 — CPU, storage and memory optimization](ROADMAP.md#phase-5c3)**. Warp now schedules two readers independently and can [reuse connections and group requests](ROADMAP.md#phase-5c2). Help us find where CPU time and memory go while keeping every integrity check.
+Our current focus is **[Phase 5C.4A — Adaptive request sizing](ROADMAP.md#phase-5c4a)**. Warp currently [chooses a request size](ROADMAP.md#phase-5c2) once per file. Can the timing of later responses tell us when to change that size without sending extra probes?
 
 The [full roadmap](ROADMAP.md) covers CPU and memory work, adaptive connections, recovery and the Windows beta. Normal is the working desktop mode. Warp is test-only. Contributions to Normal, accessibility, documentation and tests are welcome throughout these phases.
 
@@ -26,19 +26,20 @@ Start with a small experiment or regression test. Check [open pull requests](htt
 
 | Area | Starting point | Test idea |
 | --- | --- | --- |
-| CPU cost | [Measurement harness](src/download/warp/measure.rs) | At matching transfer rates, divide client CPU seconds by verified GiB. Include final verification and measure the server separately. |
-| Network and scheduling | [Coordinator](src/download/warp/parallel.rs) | Count wakeups per request and time spent waiting for another turn. Compare a shared bandwidth limit with an unrestricted transfer. |
-| Integrity | [SHA-256 checks](src/download/warp/integrity.rs) | Time hashing during transfer and the final file reread separately. Verify the same synthetic bytes in both runs. |
-| Storage | [Positional writer](src/download/warp/positional.rs) and [storage tests](src/download/warp/storage_tests.rs) | Measure writes and filesystem syncs separately. Check whether a slow sync stalls the other reader. |
-| Memory | [Buffers](src/download/warp/positional.rs) | Track allocations, private bytes and working set across repeated completion and cancellation cycles. Check for retained buffers and handles. |
-| Unequal readers | [Continuous scheduling tests](src/download/warp/continuous_tests.rs) | Hold one reader on a larger file. Check when its peer can claim more work as the planning window advances. |
-| Connection setup | [Loopback server](src/download/warp/loopback.rs) and [grouped request tests](src/download/warp/group_tests.rs) | Compare a slow initial connection with a delay on every response. Does the 50 ms probe threshold choose a useful request size in both cases? |
+| Request sizing | [Coordinator](src/download/warp/parallel.rs) and [grouped request tests](src/download/warp/group_tests.rs) | Compare 4, 8 and 16 MiB requests on the same file. Track time to completion and bytes retried. Keep the 4 MiB integrity checks independent. |
+| Variable delays | [Loopback server](src/download/warp/loopback.rs) | Change the response delay midway through a transfer. Check how quickly a reader could detect the change using ordinary requests. |
+| Connection setup | [Grouped request tests](src/download/warp/group_tests.rs) | Compare a slow first connection with a delay on every response. Record setup and time to first byte separately for new and reused connections. |
+| Unequal readers | [Continuous scheduling tests](src/download/warp/continuous_tests.rs) | Slow one reader near the end of a large file. Measure how long its partner sits idle under a shared bandwidth cap. |
+| CPU on fewer cores | [Measurement harness](src/download/warp/measure.rs) and [verification](src/download/warp/integrity.rs) | Compare serial and parallel checks under load. Report elapsed verification time and client CPU seconds per verified GiB at matching transfer rates. |
+| Resource cleanup | [Positional writer](src/download/warp/positional.rs) | Repeat completion and cancellation. Group remaining Windows handles by type and check whether counts stabilize after workers exit. |
+| Independent checks | [Storage tests](src/download/warp/storage_tests.rs) | Test altered piece data and a wrong expected whole-file hash separately. Include a short final block and check that both buffers can be reused after a read error. |
 
-After [setting up a working copy](#set-up-a-working-copy), run both test groups from the repository root.
+After [setting up a working copy](#set-up-a-working-copy), run these test groups from the repository root.
 
 ```powershell
 cargo test --locked --offline group_tests
 cargo test --locked --offline continuous_tests
+cargo test --locked --offline positional::tests
 ```
 
 For a performance change, compare one variable at a time against the same baseline. Include the commit, Windows and Rust versions, release build settings, file size, server behavior and number of runs. Share a small before-and-after table with elapsed time, request and connection counts, CPU time, memory and the integrity result. Identify local loopback results clearly.

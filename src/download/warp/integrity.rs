@@ -4,6 +4,8 @@ use ring::digest::{Context, SHA256};
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
+    sync::mpsc::sync_channel,
+    thread,
 };
 
 pub(super) type Hash = [u8; 32];
@@ -91,31 +93,59 @@ impl Receipt {
     pub(super) fn verify(
         &self,
         mut file: &File,
-        scratch: &mut [u8],
+        buffers: [&mut [u8]; 2],
         expected: Option<Hash>,
     ) -> io::Result<Hash> {
         let total = self.chain.total;
-        if !self.complete() || file.metadata()?.len() != total || scratch.len() != BLOCK {
+        if !self.complete()
+            || file.metadata()?.len() != total
+            || buffers.iter().any(|buf| buf.len() != BLOCK)
+        {
             return Err(io::Error::from(io::ErrorKind::InvalidData));
         }
         file.seek(SeekFrom::Start(0))?;
-        let mut chain = Chain::new(total);
-        let mut whole = Context::new(&SHA256);
-        let mut remaining = total;
-        while remaining != 0 {
-            let mut extent = Context::new(&SHA256);
-            let mut left = remaining.min(EXTENT);
-            while left != 0 {
-                let n = left.min(BLOCK as u64) as usize;
-                file.read_exact(&mut scratch[..n])?;
-                extent.update(&scratch[..n]);
-                whole.update(&scratch[..n]);
-                left -= n as u64;
-                remaining -= n as u64;
+        let (chain, actual) = thread::scope(|scope| -> io::Result<_> {
+            // The writer has drained. Pass its two spare blocks by exclusive
+            // borrow so neither can be refilled until both hashes consumed it.
+            let (send, work) = sync_channel::<(&mut [u8], usize)>(2);
+            let (recycle, ready) = sync_channel(2);
+            for block in buffers {
+                recycle.send(block).map_err(|_| io::ErrorKind::BrokenPipe)?;
             }
-            chain.append(digest(extent));
-        }
-        let actual = digest(whole);
+            let verifier = thread::Builder::new().spawn_scoped(scope, move || {
+                let mut whole = Context::new(&SHA256);
+                for (scratch, n) in work {
+                    whole.update(&scratch[..n]);
+                    if recycle.send(scratch).is_err() {
+                        break; // Reader failed and the scope is draining.
+                    }
+                }
+                digest(whole)
+            })?;
+
+            let mut chain = Chain::new(total);
+            let mut remaining = total;
+            while remaining != 0 {
+                let mut extent = Context::new(&SHA256);
+                let mut left = remaining.min(EXTENT);
+                while left != 0 {
+                    let n = left.min(BLOCK as u64) as usize;
+                    let scratch = ready.recv().map_err(|_| io::ErrorKind::BrokenPipe)?;
+                    file.read_exact(&mut scratch[..n])?;
+                    extent.update(&scratch[..n]);
+                    send.send((scratch, n))
+                        .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                    left -= n as u64;
+                    remaining -= n as u64;
+                }
+                chain.append(digest(extent));
+            }
+            drop(send);
+            let actual = verifier
+                .join()
+                .map_err(|_| io::Error::other("SHA-256 worker failed"))?;
+            Ok((chain, actual))
+        })?;
         if file.metadata()?.len() != total
             || chain.value != self.chain.value
             || expected.is_some_and(|h| h != actual)

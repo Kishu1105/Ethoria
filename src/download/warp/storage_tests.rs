@@ -652,7 +652,11 @@ fn shutdown_reports_sync_error_and_retains_verified_receipt() {
     let file = File::open(dir.path().join("synthetic.bin.part")).unwrap();
     report
         .receipt
-        .verify(&file, &mut vec![0; BLOCK], Some(expected))
+        .verify(
+            &file,
+            [&mut vec![0; BLOCK], &mut vec![0; BLOCK]],
+            Some(expected),
+        )
         .unwrap();
 }
 
@@ -668,4 +672,63 @@ fn zero_byte_identity_receipt_rejects_an_unexpected_hard_link() {
     fs::hard_link(&path, &alias).unwrap();
     assert!(!report.owner.inspect(dir.path(), None, 0));
     assert!(path.exists() && alias.exists());
+}
+
+#[test]
+fn verification_recycles_writer_blocks_in_order_across_a_short_tail() {
+    let dir = sandbox();
+    let mut w = create(&dir, EXTENT + BLOCK as u64 + 17);
+    commit(&mut w, 1);
+    commit(&mut w, 0);
+    let expected = compare_source(&mut w);
+    let addresses = w.blocks[0].each_ref().map(|b| b.bytes.as_ptr());
+    for fill in [0x55, 0xaa] {
+        for block in &mut w.blocks[0] {
+            block.bytes.fill(fill);
+        }
+        assert_eq!(w.verify(Some(expected)).unwrap(), expected);
+        assert_eq!(w.blocks[0].each_ref().map(|b| b.bytes.as_ptr()), addresses);
+        assert_eq!(w.pending(), 0);
+    }
+}
+
+#[test]
+fn reread_error_releases_the_verifier_and_both_buffers() {
+    let dir = sandbox();
+    let mut w = create(&dir, 2 * BLOCK as u64 + 1);
+    commit(&mut w, 0);
+    let expected = compare_source(&mut w);
+    let report = w.shutdown();
+    report.sync.unwrap();
+    let path = dir.path().join("synthetic.bin.part");
+    let mut first = vec![0; BLOCK];
+    let mut second = vec![0; BLOCK];
+    let write_only = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    assert!(
+        report
+            .receipt
+            .verify(&write_only, [&mut first, &mut second], Some(expected))
+            .is_err()
+    );
+    drop(write_only);
+    let file = File::open(path).unwrap();
+    assert_eq!(
+        report
+            .receipt
+            .verify(
+                &file,
+                [&mut first, &mut second[..BLOCK - 1]],
+                Some(expected)
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(
+        report
+            .receipt
+            .verify(&file, [&mut first, &mut second], Some(expected))
+            .unwrap(),
+        expected
+    );
 }

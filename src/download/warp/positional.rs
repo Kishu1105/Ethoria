@@ -322,8 +322,9 @@ impl Writer {
         }
         let file = self.partial.checked_handle(&self.owner)?;
         file.sync_all()?;
+        let [first, second] = &mut self.blocks[0];
         self.receipt
-            .verify(file, &mut self.blocks[0][0].bytes, expected)
+            .verify(file, [&mut first.bytes, &mut second.bytes], expected)
     }
 
     fn stop(&mut self) {

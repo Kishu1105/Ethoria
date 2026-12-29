@@ -2,9 +2,9 @@
 
 **Current phase · 5C — Warp performance and efficiency**
 
-**Latest completed · [5C.3 — Parallel integrity verification](#phase-5c3)**
+**Latest completed · [5C.4A — Adaptive request sizing](#phase-5c4a)**
 
-**Next · [5C.4A — Adaptive request sizing](#phase-5c4a)**
+**Next · [5C.4B — Intelligent reader scaling](#phase-5c4b)**
 
 Ethoria is a **pre-alpha Windows download manager**. Use **Normal** for downloads in the desktop app. **Warp** is a test-only prototype. The selector is a preview. Completing an engine milestone does not enable Warp in the app.
 
@@ -48,9 +48,9 @@ See the [download guide](docs/downloads.md) for everyday use and limitations.
 
 The test-only Warp client can keep two idle connections per host, one for each reader. When the server keeps a connection open, a reader can reuse it for another request. Normal keeps its existing limit of one idle connection per host.
 
-Warp uses the first one-byte probe to choose a request size once per file. On fast connections, small requests let a free reader take more work sooner. Larger requests slowed some local transfers and could leave one reader waiting for a slow partner. When each response takes longer to start, grouping adjacent ranges cuts the number of times a reader must wait for a response.
+Warp uses a one-byte probe as a starting hint. Smaller requests let a free reader take more work sooner. When each response takes a while to start, grouping adjacent ranges reduces the number of waits. [Phase 5C.4A](#phase-5c4a) added the ability to reconsider the size as requests finish.
 
-| Probe and file size | Maximum per request |
+| Probe and file size | Initial request size |
 | --- | --- |
 | Probe took less than 50 ms or needed a retry | 4 MiB |
 | First probe took at least 50 ms, file 32 to under 64 MiB | 4 MiB |
@@ -71,19 +71,21 @@ In controlled local tests, [parallel verification](src/download/warp/integrity.r
 
 ### Phase 5C.4
 
-**Planned · Adaptive connections and resource use**
+**In progress · Adaptive connections and resource use**
 
 #### Phase 5C.4A
 
-**Next · Adaptive request sizing**
+**Complete · Adaptive request sizing**
 
-- Separate the time to open a connection from recurring delays before each response. Use timing from requests already in progress to avoid extra probes.
-- Evaluate when to switch between 4, 8 and 16 MiB requests. Keep verifying each 4 MiB piece independently, including a shorter final piece.
-- Test uneven reader speeds and reduce the risk of a large, slow final range keeping the other reader idle.
+Test-only Warp compares how long readers wait for response headers with how long it takes to receive and store 4 MiB of data. If the first connection was slow but later responses start quickly, Warp can switch to smaller requests. If later responses repeatedly start slowly, it can group more pieces. The [request policy](src/download/warp/sizing.rs) uses existing traffic and waits for consistent evidence before changing its choice.
+
+Only new requests can change size. Warp chooses up to 4, 8 or 16 MiB depending on file size and available work. A slow reader or an active bandwidth limit can bring the next request back to a single piece. After an interruption, Warp retries missing pieces individually. Each 4 MiB piece and any shorter final piece still gets its own integrity check.
+
+The timing thresholds remain experimental. Connection setup and server delays can be difficult to separate. CPU cost and performance under changing conditions still need testing. The prototype still allows at most two readers.
 
 #### Phase 5C.4B
 
-**Planned · Intelligent reader scaling**
+**Next · Intelligent reader scaling**
 
 - Compare one reader with two. Add or remove a reader based on useful throughput, remaining work and available resources. Investigate a third only if measurements justify it. The current ceiling is two.
 - Respect global and per-host request limits, including probes and retries. Preserve bandwidth limits and one share per file regardless of reader count.
@@ -146,5 +148,6 @@ Normal remains the default. Enabling Warp requires a separate review of the meas
 | 5C.1 | Continuous scheduling for two independent readers |
 | [5C.2](#phase-5c2) | HTTP connection reuse and conditional grouping of adjacent ranges |
 | [5C.3](#phase-5c3) | Independent piece and whole-file checks in one final reread using bounded buffers |
+| [5C.4A](#phase-5c4a) | Adaptive sizing of new requests based on response delays and delivery time |
 
 See [Contributing](CONTRIBUTING.md) to propose a change. Use the [security policy](SECURITY.md) for private vulnerability reports.

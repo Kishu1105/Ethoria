@@ -23,6 +23,10 @@ use tokio::{
     task::block_in_place,
 };
 
+#[path = "sizing.rs"]
+mod sizing;
+use sizing::{Policy, Sample};
+
 #[derive(Debug, PartialEq, Eq)]
 enum Error {
     Protocol(Failure),
@@ -80,18 +84,14 @@ struct Stats {
     buffers: usize,
 }
 
-// Choose once from the existing probe. A slow probe is only a hint:
+// Seed the first assignments from the existing probe. A slow probe is only a hint:
 // connection setup can also dominate it. Never count backoff as latency.
 // Leave at least eight assignments so a slow reader cannot own half a file.
 fn request_extents(total: u64, probe: Duration, retries: usize) -> usize {
     if retries != 0 || probe < Duration::from_millis(50) {
         return 1;
     }
-    match total / super::EXTENT {
-        0..=15 => 1,
-        16..=31 => 2,
-        _ => 4,
-    }
+    sizing::ceiling(total)
 }
 
 struct Session {
@@ -102,6 +102,9 @@ struct Session {
     id: u64,
     url: Url,
     width: Option<usize>,
+    initial: usize,
+    probe_headers: Cell<Duration>,
+    writing: Cell<Duration>,
     window_opened: Notify,
     timeout: Duration,
     cancel: Arc<Notify>,
@@ -110,6 +113,7 @@ struct Session {
 
 struct Stream {
     response: Response,
+    headers: Duration,
     gate: Backoff,
     _permit: OwnedSemaphorePermit,
 }
@@ -129,6 +133,9 @@ impl Session {
             flow,
             turn: Mutex::new(()),
             width: None,
+            initial: 1,
+            probe_headers: Cell::default(),
+            writing: Cell::default(),
             window_opened: Notify::new(),
             timeout: Duration::from_secs(30),
             cancel: Arc::default(),
@@ -144,6 +151,9 @@ impl Session {
         );
         for _ in 0..=10 {
             let permit = self.admission.enter(&url, &mut gate).await;
+            // Time only send-to-headers, after admission and cooldown.
+            let prior = self.writing.get();
+            let start = Instant::now();
             let response = self
                 .client
                 .get(url.clone())
@@ -151,6 +161,7 @@ impl Session {
                 .send()
                 .await
                 .map_err(|e| network(&mut gate, &e))?;
+            let headers = start.elapsed().saturating_sub(self.writing.get() - prior);
             if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
                 if pin.is_some() {
                     return Err(Error::Protocol(Failure::ResourceChanged));
@@ -175,6 +186,7 @@ impl Session {
                 response,
                 gate,
                 _permit: permit,
+                headers,
             });
         }
         Err(Error::Network)
@@ -198,6 +210,7 @@ impl Session {
 
     async fn probe(&self) -> Result<Identity> {
         let mut s = self.open(None, Request::Probe).await?;
+        self.probe_headers.set(s.headers);
         let response = &mut s.response;
         let mut probe = Probe::accept(response.url(), response.status(), response.headers())
             .map_err(Error::Protocol)?;
@@ -212,7 +225,16 @@ impl Session {
         probe.finish(true).map_err(Error::Protocol)
     }
 
-    async fn reader(&self, writer: &RefCell<Writer>, mut lease: Lease) -> Result<()> {
+    // Both readers are polled on the same task. A synchronous write by
+    // either can delay polling the other's response.
+    fn write<T>(&self, op: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let start = Instant::now();
+        let result = block_in_place(op);
+        self.writing.set(self.writing.get() + start.elapsed());
+        result
+    }
+
+    async fn reader(&self, writer: &RefCell<Writer>, mut lease: Lease) -> Result<Sample> {
         let span = super::Span {
             start: lease.span.start,
             end: lease.request_end,
@@ -220,6 +242,8 @@ impl Session {
         let mut stream = self
             .open(Some(&lease.pin), Request::Pinned(&lease.pin, span))
             .await?;
+        let headers = stream.headers;
+        let body = Instant::now();
         let resp = &mut stream.response;
         // A size rejection can be retried as individual pinned ranges.
         // Never reinterpret a validator failure or a malformed 206.
@@ -268,7 +292,7 @@ impl Session {
                         len: filled,
                     };
                     w.enqueue(reader, cmd, |_| {})?;
-                    block_in_place(|| w.flush(reader))?;
+                    self.write(|| w.flush(reader))?;
                     offset += filled as u64;
                     filled = 0;
                     // Sync full interior extents even if the next read
@@ -281,7 +305,7 @@ impl Session {
                                 last.span.end < lease.pin.total
                                     && matches!(last.phase, super::super::Phase::Durable)
                             });
-                        block_in_place(|| w.seal(reader))?;
+                        self.write(|| w.seal(reader))?;
                         if waiting {
                             self.window_opened.notify_one();
                         }
@@ -295,8 +319,12 @@ impl Session {
         if offset != span.end || filled != 0 {
             return Err(Error::Retry(0));
         }
-        block_in_place(|| writer.borrow_mut().seal(reader))?;
-        Ok(())
+        self.write(|| writer.borrow_mut().seal(reader))?;
+        Ok(Sample {
+            headers,
+            service: body.elapsed(),
+            bytes: span.end - span.start,
+        })
     }
 
     async fn wait_retry(&self, budget: &mut Backoff, until: u64, stats: &mut Stats) -> Result<()> {
@@ -316,6 +344,26 @@ impl Session {
     // Only this coordinator leases work. Both pinned futures are dropped
     // before the caller can drain or reissue anything, including on cancel.
     async fn transfer(&self, w: &RefCell<Writer>, readers: usize) -> Result<()> {
+        let mut policy = Policy::new(w.borrow().plan.pin.total, self.initial);
+        let reserve = |plan: &mut Plan, policy: &Policy, lane| {
+            // Recovery always uses individual missing extents. Fixtures can
+            // pin a width on the first attempt for transport regression tests.
+            let width = if plan.attempt != 1 {
+                1
+            } else if let Some(width) = self.width {
+                width
+            } else {
+                let available = plan
+                    .window
+                    .iter()
+                    .skip_while(|s| !matches!(s.phase, super::super::Phase::Missing))
+                    .take(4)
+                    .take_while(|s| matches!(s.phase, super::super::Phase::Missing))
+                    .count();
+                policy.choose(lane, available, !self.flow.unlimited())
+            };
+            plan.reserve(width)
+        };
         let mut first = std::pin::pin!(None);
         let mut second = std::pin::pin!(None);
         loop {
@@ -324,13 +372,13 @@ impl Session {
             {
                 let plan = &mut w.borrow_mut().plan;
                 if first.is_none()
-                    && let Some(lease) = plan.reserve(self.width.unwrap_or(1))
+                    && let Some(lease) = reserve(plan, &policy, 0)
                 {
                     first.set(Some(self.reader(w, lease)));
                 }
                 if readers == 2
                     && second.is_none()
-                    && let Some(lease) = plan.reserve(self.width.unwrap_or(1))
+                    && let Some(lease) = reserve(plan, &policy, 1)
                 {
                     second.set(Some(self.reader(w, lease)));
                 }
@@ -348,11 +396,11 @@ impl Session {
             tokio::select! {
                 _ = self.window_opened.notified(), if readers == 2 && (first.is_none() || second.is_none()) => {}
                 result = async { first.as_mut().as_pin_mut().unwrap().await }, if first.is_some() => {
-                    result?;
+                    policy.observe(0,result?);
                     first.set(None);
                 }
                 result = async { second.as_mut().as_pin_mut().unwrap().await }, if second.is_some() => {
-                    result?;
+                    policy.observe(1,result?);
                     second.set(None);
                 }
             }
@@ -443,9 +491,10 @@ impl Session {
             stats.payload = self.charged.get() + stats.durable;
             return Ok(());
         };
-        // A fixture can explicitly force a width to isolate transport costs.
-        self.width
-            .get_or_insert_with(|| request_extents(pin.total, stats.probe, stats.retries));
+        self.initial = request_extents(pin.total, self.probe_headers.get(), stats.retries);
+        if stats.retries != 0 {
+            self.width = Some(1);
+        }
         let plan = Plan::new(pin, 1).ok_or(Error::Storage)?;
         let writer = RefCell::new(block_in_place(|| {
             Writer::create(self.id, directory, NAME, plan)

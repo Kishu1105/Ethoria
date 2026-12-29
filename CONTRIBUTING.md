@@ -4,7 +4,7 @@ Start small. A clear bug report, a better explanation of a confusing control or 
 
 ## Current focus
 
-Our current focus is **[Phase 5C.4A — Adaptive request sizing](ROADMAP.md#phase-5c4a)**. Warp currently [chooses a request size](ROADMAP.md#phase-5c2) once per file. Can the timing of later responses tell us when to change that size without sending extra probes?
+Our current focus is **[Phase 5C.4B — Intelligent reader scaling](ROADMAP.md#phase-5c4b)**. When does a second reader save enough time to justify opening another connection? Warp already [adjusts request sizes](ROADMAP.md#phase-5c4a) during a transfer. The next step is to study when to use one reader or two.
 
 The [full roadmap](ROADMAP.md) covers CPU and memory work, adaptive connections, recovery and the Windows beta. Normal is the working desktop mode. Warp is test-only. Contributions to Normal, accessibility, documentation and tests are welcome throughout these phases.
 
@@ -26,17 +26,19 @@ Start with a small experiment or regression test. Check [open pull requests](htt
 
 | Area | Starting point | Test idea |
 | --- | --- | --- |
-| Request sizing | [Coordinator](src/download/warp/parallel.rs) and [grouped request tests](src/download/warp/group_tests.rs) | Compare 4, 8 and 16 MiB requests on the same file. Track time to completion and bytes retried. Keep the 4 MiB integrity checks independent. |
-| Variable delays | [Loopback server](src/download/warp/loopback.rs) | Change the response delay midway through a transfer. Check how quickly a reader could detect the change using ordinary requests. |
-| Connection setup | [Grouped request tests](src/download/warp/group_tests.rs) | Compare a slow first connection with a delay on every response. Record setup and time to first byte separately for new and reused connections. |
-| Unequal readers | [Continuous scheduling tests](src/download/warp/continuous_tests.rs) | Slow one reader near the end of a large file. Measure how long its partner sits idle under a shared bandwidth cap. |
-| CPU on fewer cores | [Measurement harness](src/download/warp/measure.rs) and [verification](src/download/warp/integrity.rs) | Compare serial and parallel checks under load. Report elapsed verification time and client CPU seconds per verified GiB at matching transfer rates. |
+| Reader count | [Coordinator](src/download/warp/parallel.rs) and [request policy](src/download/warp/sizing.rs) | Compare one and two readers on identical files. Keep the sizing policy fixed and vary how much work remains when the second reader starts. |
+| Connection setup | [Loopback server](src/download/warp/loopback.rs) | Compare opening a second connection with reusing an idle one. Record time to the first useful byte and time to verified completion. |
+| Unequal readers | [Continuous scheduling tests](src/download/warp/continuous_tests.rs) | Slow one reader near the end of a transfer. Measure how long its partner waits and check that no range is assigned twice. |
+| Changing conditions | [Policy tests](src/download/warp/sizing_tests.rs) | Change response delays at the same byte offset in each run. Can a proposed reader policy distinguish a short spike from a lasting change without repeatedly switching reader counts? |
+| CPU efficiency | [Measurement harness](src/download/warp/measure.rs) and [verification](src/download/warp/integrity.rs) | Compare CPU seconds per verified GiB at matched transfer rates, especially on systems with fewer cores. Include final verification. |
+| Shared bandwidth | [Grouped request tests](src/download/warp/group_tests.rs) | Run competing files under a shared limit. Check that each file keeps one bandwidth share, priorities still apply and both global and per-host request limits hold. |
 | Resource cleanup | [Positional writer](src/download/warp/positional.rs) | Repeat completion and cancellation. Group remaining Windows handles by type and check whether counts stabilize after workers exit. |
 | Independent checks | [Storage tests](src/download/warp/storage_tests.rs) | Test altered piece data and a wrong expected whole-file hash separately. Include a short final block and check that both buffers can be reused after a read error. |
 
 After [setting up a working copy](#set-up-a-working-copy), run these test groups from the repository root.
 
 ```powershell
+cargo test --locked --offline sizing::tests
 cargo test --locked --offline group_tests
 cargo test --locked --offline continuous_tests
 cargo test --locked --offline positional::tests

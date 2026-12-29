@@ -244,3 +244,34 @@ fn initial_request_size_limits_slow_tails_and_ignores_retry_waits() {
     assert_eq!(request_extents(512 * MIB, slow, 1), 1);
     assert_eq!(request_extents(512 * MIB, Duration::from_millis(5), 0), 1);
 }
+
+#[test]
+fn delayed_data_groups_new_leases_and_a_cut_restores_single_extents() {
+    engine::transfer_runtime().unwrap().block_on(async {
+        // One reader makes the order of leases and the exact replay deterministic.
+        for cut in [false, true] {
+            let size = 64 * MIB + 17;
+            let case = if cut { "keep-adapt-cut" } else { "keep-adapt" };
+            let server = Server::start(size, case).await;
+            let (stats, _) = success(fixture(server.url.clone()), size, 1).await;
+            let ranges = server.counts.ranges.lock().unwrap();
+            assert_eq!(server.counts.probes.load(Ordering::SeqCst), 1);
+            let index = ranges
+                .iter()
+                .position(|&(a, b)| b - a == 2 * EXTENT)
+                .unwrap();
+            assert!(
+                ranges
+                    .iter()
+                    .all(|&(a, b)| a % EXTENT == 0 && (b == size || b % EXTENT == 0))
+            );
+            assert_eq!(stats.retries, usize::from(cut));
+            let replay = if cut { 512 * 1024 } else { 0 };
+            assert_eq!(stats.payload, size + 1 + replay);
+            if cut {
+                assert_eq!(ranges[index + 1].0, ranges[index].0 + EXTENT);
+                assert!(ranges[index + 1..].iter().all(|&(a, b)| b - a <= EXTENT));
+            }
+        }
+    });
+}

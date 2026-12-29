@@ -6,6 +6,7 @@ Ethoria contributors adapted portions of [FluxDown](https://github.com/zerx-lab/
 
 - [http_resume.rs, lines 50–84](https://github.com/zerx-lab/FluxDown/blob/1711460e2e7c068256f0a237226eef92cdea1b24/native/engine/src/http_resume.rs#L50-L84) informed the adapted finite response checks in `src/download/warp/probe.rs`. Changes include checked half-open intervals, Ethoria's header and validator helpers, and separate body completion checks.
 - [segment_coordinator.rs, lines 4678–4728](https://github.com/zerx-lab/FluxDown/blob/1711460e2e7c068256f0a237226eef92cdea1b24/native/engine/src/segment_coordinator.rs#L4678-L4728) supplied coverage checks adapted in `src/download/warp/plan.rs` for ordered, bounded windows without sorting or inclusive-end arithmetic.
+- [request_path.rs, lines 57–70](https://github.com/zerx-lab/FluxDown/blob/1711460e2e7c068256f0a237226eef92cdea1b24/native/engine/src/segment_coordinator/request_path.rs#L57-L70) supplied the timing smoother adapted on 2026-12-29 in `src/download/warp/sizing.rs`. Ethoria applies the quarter-weight update to bounded per-reader delivery time per 4 MiB, separately from header timing, without shared atomic state.
 
 These adaptations are test-only and carry no warranty as provided in the license.
 

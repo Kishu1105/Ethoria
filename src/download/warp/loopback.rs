@@ -164,6 +164,9 @@ async fn respond(socket: &TcpStream, size: u64, case: &str, state: Arc<Counts>) 
     };
     if ordinal > 0 {
         state.ranges.lock().unwrap().push((start, end));
+        if matches!(case, "keep-adapt" | "keep-adapt-cut") {
+            sleep(Duration::from_millis(120)).await;
+        }
         if case == "reject-group" && end - start > 4 * MIB {
             return send(
                 socket,
@@ -323,6 +326,10 @@ async fn respond(socket: &TcpStream, size: u64, case: &str, state: Arc<Counts>) 
         if case == "group-window" && !probe && start == 0 && pos == 4 * MIB {
             // Extent 32 must be requested before we send the rest of group zero.
             state.advance.notified().await;
+        }
+        if case == "keep-adapt-cut" && end - start > 4 * MIB && pos == start + 4 * MIB + 512 * 1024
+        {
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
         if ordinal == 1 && matches!(case, "keep-cut" | "keep-boundary" | "keep-changed") {
             let extra = if case == "keep-cut" { 512 * 1024 } else { 0 };

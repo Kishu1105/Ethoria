@@ -238,6 +238,26 @@ async fn respond(socket: &TcpStream, size: u64, case: &str, state: Arc<Counts>) 
         let n = state.active.fetch_add(1, Ordering::SeqCst) + 1;
         state.peak.fetch_max(n, Ordering::SeqCst);
         live = Some(Live(state.clone()));
+        if matches!(case, "scale-cut" | "scale-cancel") {
+            if ordinal == 1 {
+                // Pace the initial prefix, then wait for a real second lease.
+                sleep(Duration::from_millis(120)).await;
+                let mut buf = vec![0; 2 * BLOCK];
+                source(start, &mut buf);
+                send(socket, &buf).await?;
+                state.advance.notified().await;
+                if case == "scale-cut" {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+            } else if ordinal == 2 {
+                state.advance.notify_one();
+                state.parked.notify_one();
+            }
+            if ordinal <= 2 {
+                socket.peek(&mut [0]).await?;
+                return Ok(());
+            }
+        }
     }
     let mut truncate = false;
     if ordinal > 0
@@ -704,6 +724,9 @@ mod continuous_tests;
 
 #[path = "group_tests.rs"]
 mod group_tests;
+
+#[path = "reader_tests.rs"]
+mod reader_tests;
 
 #[path = "measure.rs"]
 mod measure;

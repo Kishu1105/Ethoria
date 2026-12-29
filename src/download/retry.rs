@@ -92,6 +92,24 @@ impl Backoff {
     pub fn release(&mut self) {
         self.lease = None;
     }
+    #[cfg(test)]
+    pub(super) fn try_spare(&mut self, url: &reqwest::Url, primary_pending: bool) -> bool {
+        let g = self.hosts.gate(url);
+        // A speculative reader never queues ahead of another file. Leave
+        // room for a waiting primary as well as one competing download.
+        if g.permits.available_permits() < 2 + usize::from(primary_pending) {
+            return false;
+        }
+        let Ok(permit) = g.permits.clone().try_acquire_owned() else {
+            return false;
+        };
+        if g.until.load(Ordering::Acquire) > now_ms() {
+            return false;
+        }
+        self.lease = Some((g, permit));
+        true
+    }
+
     // Release before following redirects, including cycles across saturated hosts.
     pub async fn enter(&mut self, url: &reqwest::Url) {
         self.release();

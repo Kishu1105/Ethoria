@@ -23,6 +23,10 @@ use tokio::{
     task::block_in_place,
 };
 
+#[path = "scaling.rs"]
+mod scaling;
+use scaling::{Controller, Point};
+
 #[path = "sizing.rs"]
 mod sizing;
 use sizing::{Policy, Sample};
@@ -59,7 +63,23 @@ impl Default for Admission {
     }
 }
 
+type Ticket = (Backoff, OwnedSemaphorePermit);
+
 impl Admission {
+    fn gate(&self) -> Backoff {
+        Backoff::new(self.hosts.clone(), watch::channel(String::new()).0)
+    }
+
+    fn spare(&self, url: &Url, primary_pending: bool) -> Option<Ticket> {
+        if self.global.available_permits() < 2 + usize::from(primary_pending) {
+            return None;
+        }
+        let permit = self.global.clone().try_acquire_owned().ok()?;
+        let mut gate = self.gate();
+        gate.try_spare(url, primary_pending)
+            .then_some((gate, permit))
+    }
+
     async fn enter(&self, url: &Url, backoff: &mut Backoff) -> OwnedSemaphorePermit {
         loop {
             backoff.enter(url).await;
@@ -102,6 +122,8 @@ struct Session {
     id: u64,
     url: Url,
     width: Option<usize>,
+    adaptive: bool,
+    prefix: Cell<Option<Duration>>,
     initial: usize,
     probe_headers: Cell<Duration>,
     writing: Cell<Duration>,
@@ -133,6 +155,8 @@ impl Session {
             flow,
             turn: Mutex::new(()),
             width: None,
+            adaptive: false,
+            prefix: Cell::default(),
             initial: 1,
             probe_headers: Cell::default(),
             writing: Cell::default(),
@@ -143,14 +167,22 @@ impl Session {
         }
     }
 
-    async fn open(&self, pin: Option<&Identity>, request: Request<'_>) -> Result<Stream> {
+    async fn open(
+        &self,
+        pin: Option<&Identity>,
+        request: Request<'_>,
+        ticket: Option<Ticket>,
+    ) -> Result<Stream> {
         let mut url = pin.map_or(&self.url, |p| &p.url).clone();
-        let mut gate = Backoff::new(
-            self.admission.hosts.clone(),
-            watch::channel(String::new()).0,
-        );
+        let (mut gate, mut reserved) = match ticket {
+            Some((gate, permit)) => (gate, Some(permit)),
+            None => (self.admission.gate(), None),
+        };
         for _ in 0..=10 {
-            let permit = self.admission.enter(&url, &mut gate).await;
+            let permit = match reserved.take() {
+                Some(permit) => permit,
+                None => self.admission.enter(&url, &mut gate).await,
+            };
             // Time only send-to-headers, after admission and cooldown.
             let prior = self.writing.get();
             let start = Instant::now();
@@ -209,7 +241,7 @@ impl Session {
     }
 
     async fn probe(&self) -> Result<Identity> {
-        let mut s = self.open(None, Request::Probe).await?;
+        let mut s = self.open(None, Request::Probe, None).await?;
         self.probe_headers.set(s.headers);
         let response = &mut s.response;
         let mut probe = Probe::accept(response.url(), response.status(), response.headers())
@@ -234,13 +266,18 @@ impl Session {
         result
     }
 
-    async fn reader(&self, writer: &RefCell<Writer>, mut lease: Lease) -> Result<Sample> {
+    async fn reader(
+        &self,
+        writer: &RefCell<Writer>,
+        mut lease: Lease,
+        ticket: Option<Ticket>,
+    ) -> Result<Sample> {
         let span = super::Span {
             start: lease.span.start,
             end: lease.request_end,
         };
         let mut stream = self
-            .open(Some(&lease.pin), Request::Pinned(&lease.pin, span))
+            .open(Some(&lease.pin), Request::Pinned(&lease.pin, span), ticket)
             .await?;
         let headers = stream.headers;
         let body = Instant::now();
@@ -295,6 +332,15 @@ impl Session {
                     self.write(|| w.flush(reader))?;
                     offset += filled as u64;
                     filled = 0;
+                    // A slow single range should not delay a trial for a full
+                    // extent. This prefix only seeds a provisional comparison.
+                    if self.adaptive && offset == 2 * BLOCK as u64 && lease.attempt == 1 {
+                        let elapsed = body.elapsed();
+                        if elapsed >= Duration::from_millis(35) && elapsed > headers {
+                            self.prefix.set(Some(elapsed));
+                            self.window_opened.notify_one();
+                        }
+                    }
                     // Sync full interior extents even if the next read
                     // fails. Keep the final receipt pending until clean EOF.
                     if offset == lease.span.end && offset < span.end {
@@ -345,6 +391,17 @@ impl Session {
     // before the caller can drain or reissue anything, including on cancel.
     async fn transfer(&self, w: &RefCell<Writer>, readers: usize) -> Result<()> {
         let mut policy = Policy::new(w.borrow().plan.pin.total, self.initial);
+        let start = Instant::now();
+        let mut scale = (self.adaptive && readers == 2).then(Controller::default);
+        self.prefix.set(None);
+        let point = |plan: &Plan| Point {
+            wall: start.elapsed(),
+            written: self.writing.get(),
+            durable: plan.progress.durable,
+            remaining: plan.pin.total - plan.progress.useful,
+            useful: plan.progress.useful,
+            limited: !self.flow.unlimited(),
+        };
         let reserve = |plan: &mut Plan, policy: &Policy, lane| {
             // Recovery always uses individual missing extents. Fixtures can
             // pin a width on the first attempt for transport regression tests.
@@ -371,16 +428,37 @@ impl Session {
             // extent is in flight. Wait on the live slot until it advances.
             {
                 let plan = &mut w.borrow_mut().plan;
-                if first.is_none()
-                    && let Some(lease) = reserve(plan, &policy, 0)
-                {
-                    first.set(Some(self.reader(w, lease)));
+                let pending = first.is_none();
+                if pending && let Some(lease) = reserve(plan, &policy, 0) {
+                    first.set(Some(self.reader(w, lease, None)));
                 }
-                if readers == 2
-                    && second.is_none()
-                    && let Some(lease) = reserve(plan, &policy, 1)
-                {
-                    second.set(Some(self.reader(w, lease)));
+                if readers == 2 && second.is_none() {
+                    let ticket = if let Some(control) = scale.as_mut() {
+                        let at = point(plan);
+                        if let Some(elapsed) = self.prefix.take() {
+                            control.prefix(elapsed, at);
+                        }
+                        if plan.attempt == 1
+                            && plan
+                                .window
+                                .iter()
+                                .any(|s| matches!(s.phase, super::super::Phase::Missing))
+                            && control.wants_peer(at, self.probe_headers.get())
+                        {
+                            let ticket = self.admission.spare(&plan.pin.url, pending);
+                            control.admission(at, ticket.is_some());
+                            ticket
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if (scale.is_none() || ticket.is_some())
+                        && let Some(lease) = reserve(plan, &policy, 1)
+                    {
+                        second.set(Some(self.reader(w, lease, ticket)));
+                    }
                 }
                 if first.is_none() && second.is_none() {
                     return if plan.complete() {
@@ -396,11 +474,19 @@ impl Session {
             tokio::select! {
                 _ = self.window_opened.notified(), if readers == 2 && (first.is_none() || second.is_none()) => {}
                 result = async { first.as_mut().as_pin_mut().unwrap().await }, if first.is_some() => {
-                    policy.observe(0,result?);
+                    let sample = result?;
+                    if let Some(control) = scale.as_mut() {
+                        control.finish(0, &sample, point(&w.borrow().plan));
+                    }
+                    policy.observe(0, sample);
                     first.set(None);
                 }
                 result = async { second.as_mut().as_pin_mut().unwrap().await }, if second.is_some() => {
-                    policy.observe(1,result?);
+                    let sample = result?;
+                    if let Some(control) = scale.as_mut() {
+                        control.finish(1, &sample, point(&w.borrow().plan));
+                    }
+                    policy.observe(1, sample);
                     second.set(None);
                 }
             }

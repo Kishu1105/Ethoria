@@ -4,7 +4,7 @@ Start small. A clear bug report, a better explanation of a confusing control or 
 
 ## Current focus
 
-Our current focus is **[Phase 5C.4B — Intelligent reader scaling](ROADMAP.md#phase-5c4b)**. When does a second reader save enough time to justify opening another connection? Warp already [adjusts request sizes](ROADMAP.md#phase-5c4a) during a transfer. The next step is to study when to use one reader or two.
+Our current focus is **[Phase 5C.4C — Resource-aware optimization and stabilization](ROADMAP.md#phase-5c4c)**. Warp can now [choose between one and two readers](ROADMAP.md#phase-5c4b). Help us measure when a second reader pays for its setup cost and how much CPU time and memory each transfer needs.
 
 The [full roadmap](ROADMAP.md) covers CPU and memory work, adaptive connections, recovery and the Windows beta. Normal is the working desktop mode. Warp is test-only. Contributions to Normal, accessibility, documentation and tests are welcome throughout these phases.
 
@@ -26,18 +26,21 @@ Start with a small experiment or regression test. Check [open pull requests](htt
 
 | Area | Starting point | Test idea |
 | --- | --- | --- |
-| Reader count | [Coordinator](src/download/warp/parallel.rs) and [request policy](src/download/warp/sizing.rs) | Compare one and two readers on identical files. Keep the sizing policy fixed and vary how much work remains when the second reader starts. |
-| Connection setup | [Loopback server](src/download/warp/loopback.rs) | Compare opening a second connection with reusing an idle one. Record time to the first useful byte and time to verified completion. |
-| Unequal readers | [Continuous scheduling tests](src/download/warp/continuous_tests.rs) | Slow one reader near the end of a transfer. Measure how long its partner waits and check that no range is assigned twice. |
-| Changing conditions | [Policy tests](src/download/warp/sizing_tests.rs) | Change response delays at the same byte offset in each run. Can a proposed reader policy distinguish a short spike from a lasting change without repeatedly switching reader counts? |
-| CPU efficiency | [Measurement harness](src/download/warp/measure.rs) and [verification](src/download/warp/integrity.rs) | Compare CPU seconds per verified GiB at matched transfer rates, especially on systems with fewer cores. Include final verification. |
-| Shared bandwidth | [Grouped request tests](src/download/warp/group_tests.rs) | Run competing files under a shared limit. Check that each file keeps one bandwidth share, priorities still apply and both global and per-host request limits hold. |
-| Resource cleanup | [Positional writer](src/download/warp/positional.rs) | Repeat completion and cancellation. Group remaining Windows handles by type and check whether counts stabilize after workers exit. |
+| CPU efficiency | [Measurement harness](src/download/warp/measure.rs) and [integrity checks](src/download/warp/integrity.rs) | Compare CPU seconds per verified GiB on systems with fewer cores. Include final synchronization and verification. |
+| Short downloads | [Coordinator](src/download/warp/parallel.rs) and [reader controller](src/download/warp/scaling.rs) | Compare one, two and adaptive readers on files near the 32 MiB threshold. Measure time to the first useful byte and time to verified completion. |
+| Variable delays | [Request policy](src/download/warp/sizing.rs) and [controller tests](src/download/warp/scaling_tests.rs) | Change response delays at the same byte offset in each run. Record request sizes, reader transitions and the time one reader spends waiting at the end. |
+| Windows resources | [Reader integration tests](src/download/warp/reader_tests.rs) | Repeat completion, interruption and cancellation. Group open handles by type and track private memory and working set after cleanup. |
+| Storage costs | [Positional writer](src/download/warp/positional.rs) | Time writes, synchronization and ownership checks separately. Preserve protection against file replacement and unexpected links. |
+| Client speed limits | [Loopback server](src/download/warp/loopback.rs) | Set a cap above and below one reader’s delivery rate. Check how quickly the transfer responds to a changed cap and whether the extra connection helps. |
+| Mixed priorities | [Grouped request tests](src/download/warp/group_tests.rs) | Run high- and low-priority files under a shared limit. Check that both make progress and that adding a reader never doubles a file’s bandwidth share. |
+| Safe retries | [Continuous scheduling tests](src/download/warp/continuous_tests.rs) | Interrupt a grouped request. Measure replayed bytes and recovery time, then verify that completed pieces stay intact and stale writes are rejected. |
 | Independent checks | [Storage tests](src/download/warp/storage_tests.rs) | Test altered piece data and a wrong expected whole-file hash separately. Include a short final block and check that both buffers can be reused after a read error. |
 
 After [setting up a working copy](#set-up-a-working-copy), run these test groups from the repository root.
 
 ```powershell
+cargo test --locked --offline scaling::tests
+cargo test --locked --offline reader_tests
 cargo test --locked --offline sizing::tests
 cargo test --locked --offline group_tests
 cargo test --locked --offline continuous_tests

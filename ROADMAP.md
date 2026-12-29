@@ -2,9 +2,9 @@
 
 **Current phase · 5C — Warp performance and efficiency**
 
-**Latest completed · [5C.4A — Adaptive request sizing](#phase-5c4a)**
+**Latest completed · [5C.4B — Intelligent adaptive reader scaling](#phase-5c4b)**
 
-**Next · [5C.4B — Intelligent reader scaling](#phase-5c4b)**
+**Next · [5C.4C — Resource-aware optimization and stabilization](#phase-5c4c)**
 
 Ethoria is a **pre-alpha Windows download manager**. Use **Normal** for downloads in the desktop app. **Warp** is a test-only prototype. The selector is a preview. Completing an engine milestone does not enable Warp in the app.
 
@@ -85,18 +85,23 @@ The timing thresholds remain experimental. Connection setup and server delays ca
 
 #### Phase 5C.4B
 
-**Next · Intelligent reader scaling**
+**Complete · Intelligent adaptive reader scaling**
 
-- Compare one reader with two. Add or remove a reader based on useful throughput, remaining work and available resources. Investigate a third only if measurements justify it. The current ceiling is two.
-- Respect global and per-host request limits, including probes and retries. Preserve bandwidth limits and one share per file regardless of reader count.
+Experimental Warp starts an adaptive transfer with one reader. If enough work and connection capacity remain, a second reader can try a real range of the file. The [controller](src/download/warp/scaling.rs) uses completed pieces to compare how much data reaches disk per second with one reader and with two. If the benefit is too small, it lets the extra reader finish its current request and stops assigning it new work.
+
+Reader count and [request size](#phase-5c4a) are separate decisions. Both readers share one bandwidth allocation for the file. Global and per-host request limits still apply. The adaptive controller uses one reader for retries and avoids starting a second while a client-side speed limit applies.
+
+Short downloads and changing server delays can make the initial estimate unreliable. Warp remains **experimental and test-only**. The desktop app continues to use Normal mode.
 
 #### Phase 5C.4C
 
-**Planned · Resource-aware optimization and stabilization**
+**Next · Resource-aware optimization and stabilization**
 
-- Compare serial and parallel verification under load on systems with fewer cores. Test competing downloads under shared bandwidth and resource limits.
-- Identify which Windows handles remain open after cleanup and why. Their count stabilized in local tests, but their types remain unknown.
-- Measure file ownership checks and look for ways to reduce their cost while preserving every filesystem protection.
+- Measure CPU time per verified GiB on systems with fewer cores. Compare serial and parallel verification under load.
+- Measure how much of a short download goes into connection setup. Vary response delays to see how request sizing and reader scaling affect each other.
+- Track Windows handles, private memory and working set across repeated downloads and cancellations. Identify which resources remain after cleanup and why.
+- Measure write, synchronization and file ownership checks separately. Look for safe ways to reduce recovery time while preserving file identity and integrity checks.
+- Test when a client-side bandwidth limit leaves room for a second reader. Check that files with different priorities make progress and each file keeps one share of the available bandwidth.
 
 ### Phase 5C.5 — Comparative benchmarks
 
@@ -149,5 +154,6 @@ Normal remains the default. Enabling Warp requires a separate review of the meas
 | [5C.2](#phase-5c2) | HTTP connection reuse and conditional grouping of adjacent ranges |
 | [5C.3](#phase-5c3) | Independent piece and whole-file checks in one final reread using bounded buffers |
 | [5C.4A](#phase-5c4a) | Adaptive sizing of new requests based on response delays and delivery time |
+| [5C.4B](#phase-5c4b) | Adaptive selection between one and two readers using observed transfer rates |
 
 See [Contributing](CONTRIBUTING.md) to propose a change. Use the [security policy](SECURITY.md) for private vulnerability reports.

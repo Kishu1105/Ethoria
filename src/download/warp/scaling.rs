@@ -9,7 +9,8 @@ pub(super) struct Point {
     pub durable: u64,
     pub remaining: u64,
     pub useful: u64,
-    pub limited: bool,
+    pub ceiling: Option<u64>,
+    pub shaping: Duration,
 }
 
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
@@ -50,13 +51,35 @@ impl Controller {
     // No credit for the solo prefix in the trial window. A failure drops the
     // entire controller before any replay, including provisional samples.
     pub(super) fn prefix(&mut self, elapsed: Duration, at: Point) {
-        if at.durable == 0 && self.state == State::Solo && at.written < elapsed / 2 {
+        if at.durable == 0 && self.state == State::Solo && at.written < elapsed * 3 / 4 {
             self.solo = rate(2 * super::BLOCK as u64, elapsed);
         }
     }
 
+    // Allow one clean, independent 4 MiB receipt in the new generation
+    // before exploring again. Leave short tails and repeated failures solo.
+    pub(super) fn may_trial(&self, attempt: u64, recovered: u64, at: Point) -> bool {
+        attempt == 1
+            || (attempt == 2
+                && at.durable > recovered
+                && (self.state != State::Solo || at.remaining >= 8 * EXTENT))
+    }
+
+    fn constrained(&self, at: Point) -> bool {
+        let Some(cap) = at.ceiling else { return false };
+        // A global cap is an upper bound, not this file's guaranteed share.
+        // Significant grant waits in a solo window also signal competition.
+        // In a pair, some waiting is expected. Judge it by aggregate gain.
+        let window = at.wall.saturating_sub(self.since.wall);
+        let shaping = at.shaping.saturating_sub(self.since.shaping);
+        self.solo * 1.12 >= cap as f64
+            || (matches!(self.state, State::Solo | State::Cooling)
+                && !window.is_zero()
+                && shaping > window / 5)
+    }
+
     pub(super) fn wants_peer(&self, at: Point, probe: Duration) -> bool {
-        if at.limited || self.state == State::Cooling {
+        if self.constrained(at) || self.state == State::Cooling {
             return false;
         }
         if self.state != State::Solo {
@@ -84,7 +107,7 @@ impl Controller {
     }
 
     pub(super) fn finish(&mut self, lane: usize, s: &Sample, at: Point) {
-        if at.limited {
+        if self.constrained(at) {
             self.transition(State::Solo, at, "local cap");
             self.solo = 0.0;
             return;
@@ -126,6 +149,19 @@ impl Controller {
         // Evaluate a whole window, not the sum of overlapping request times.
         // Bound a trial even if the other reader falls far behind.
         self.finishes[lane] = self.finishes[lane].saturating_add(1);
+        // On a slow shared bottleneck both lanes may take nearly twice
+        // as long as the original reader. Stop refilling the helper once
+        // both completed samples agree, without waiting for another wave.
+        if self.state == State::Trial
+            && self.prefix != 0
+            && elapsed >= Duration::from_millis(500)
+            && !self.finishes.contains(&0)
+            && self.cost.iter().all(|&speed| speed <= self.solo * 0.6)
+            && self.cost.iter().sum::<f64>() <= self.solo * 1.1
+        {
+            self.transition(State::Cooling, at, "shared bottleneck");
+            return;
+        }
         if bytes < 4 * EXTENT
             || elapsed < Duration::from_millis(40)
             || (elapsed < Duration::from_millis(180) && bytes < 12 * EXTENT)

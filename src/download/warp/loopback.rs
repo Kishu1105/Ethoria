@@ -238,7 +238,7 @@ async fn respond(socket: &TcpStream, size: u64, case: &str, state: Arc<Counts>) 
         let n = state.active.fetch_add(1, Ordering::SeqCst) + 1;
         state.peak.fetch_max(n, Ordering::SeqCst);
         live = Some(Live(state.clone()));
-        if matches!(case, "scale-cut" | "scale-cancel") {
+        if matches!(case, "scale-cut" | "scale-cancel" | "scale-recover") {
             if ordinal == 1 {
                 // Pace the initial prefix, then wait for a real second lease.
                 sleep(Duration::from_millis(120)).await;
@@ -246,7 +246,7 @@ async fn respond(socket: &TcpStream, size: u64, case: &str, state: Arc<Counts>) 
                 source(start, &mut buf);
                 send(socket, &buf).await?;
                 state.advance.notified().await;
-                if case == "scale-cut" {
+                if case != "scale-cancel" {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
             } else if ordinal == 2 {
@@ -257,6 +257,16 @@ async fn respond(socket: &TcpStream, size: u64, case: &str, state: Arc<Counts>) 
                 socket.peek(&mut [0]).await?;
                 return Ok(());
             }
+        }
+    }
+    if case == "scale-recover" {
+        // A serial replay would stall at the barrier. The first complete
+        // replay sample must precede both members of the new pair.
+        match ordinal {
+            3 => sleep(Duration::from_millis(100)).await,
+            4 => state.reassigned.notified().await,
+            5 => state.reassigned.notify_one(),
+            _ => {}
         }
     }
     let mut truncate = false;

@@ -85,3 +85,47 @@ fn competing_primaries_can_finish_when_no_helper_permit_is_free() {
         bw.retire(&[1, 2]);
     });
 }
+
+#[test]
+fn live_ceiling_uses_the_tighter_limit_on_the_existing_flow() {
+    let mut bw = Bandwidth::default();
+    let flow = bw.flow(7, Priority::Low);
+    assert_eq!(flow.ceiling(), None);
+    bw.set(0, Limit::stored(12_000_000));
+    assert_eq!(flow.ceiling(), Some(12_000_000));
+    bw.set(7, Limit::stored(5_000_000));
+    assert_eq!(flow.ceiling(), Some(5_000_000));
+    bw.set(0, Limit::stored(2_000_000));
+    assert_eq!(flow.ceiling(), Some(2_000_000));
+    bw.set(0, Limit::Unlimited);
+    assert_eq!(flow.ceiling(), Some(5_000_000));
+    bw.set(7, Limit::Unlimited);
+    assert_eq!(flow.ceiling(), None);
+}
+
+#[test]
+fn interrupted_trial_reopens_two_independent_missing_ranges_after_one_clean_receipt() {
+    engine::transfer_runtime().unwrap().block_on(async {
+        let size = 2 * SIZE;
+        let server = Server::start(size, "scale-recover").await;
+        let mut s = fixture(server.url.clone());
+        s.adaptive = true;
+        let admission = s.admission.clone();
+        let (stats, _) = timeout(Duration::from_secs(45), success(s, size, 2))
+            .await
+            .unwrap();
+        assert_eq!(stats.retries, 1);
+        assert_eq!(stats.payload, size + 1 + 2 * BLOCK as u64);
+        let requests = server.counts.ranges.lock().unwrap();
+        assert_eq!(requests[2], (0, 4 * MIB));
+        let mut replay = requests[2..].to_vec();
+        replay.sort_unstable();
+        assert_eq!(replay.len(), 16);
+        for (i, range) in replay.into_iter().enumerate() {
+            let start = i as u64 * 4 * MIB;
+            assert_eq!(range, (start, start + 4 * MIB));
+        }
+        assert_eq!(admission.global.available_permits(), 16);
+        assert!(admission.spare(&server.url, true).is_some());
+    });
+}

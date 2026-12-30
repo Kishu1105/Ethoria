@@ -306,6 +306,20 @@ pub(super) struct Flow {
     turn: Arc<Notify>,
 }
 impl Flow {
+    // Test-only advisory snapshot. Never grants credit or adds a waiter.
+    #[cfg(test)]
+    pub(super) fn ceiling(&self) -> Option<u64> {
+        if self.unlimited() {
+            return None;
+        }
+        let gate = self.pool.gate.lock().unwrap();
+        gate.global
+            .iter()
+            .chain(gate.files.get(&self.id))
+            .map(|b| b.rate)
+            .min()
+    }
+
     pub(super) fn unlimited(&self) -> bool {
         !(self.pool.global.load(Ordering::Acquire) || self.limited.load(Ordering::Acquire))
     }

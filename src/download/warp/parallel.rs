@@ -131,6 +131,7 @@ struct Session {
     timeout: Duration,
     cancel: Arc<Notify>,
     charged: Cell<u64>,
+    shaping: Cell<Duration>,
 }
 
 struct Stream {
@@ -164,6 +165,7 @@ impl Session {
             timeout: Duration::from_secs(30),
             cancel: Arc::default(),
             charged: Cell::new(0),
+            shaping: Cell::default(),
         }
     }
 
@@ -233,11 +235,15 @@ impl Session {
         // Hold the turn across partial grants for this frame. Handing off
         // after each grant can leave both readers waiting behind other files.
         let _turn = self.turn.lock().await;
+        let start = Instant::now();
         while bytes > 0 {
             let n = self.flow.take(bytes).await;
             self.charged.set(self.charged.get() + n as u64);
             bytes -= n;
         }
+        // Count only the holder's service time. Waiting for the same
+        // file's turn in the other lane would double-count throttling.
+        self.shaping.set(self.shaping.get() + start.elapsed());
     }
 
     async fn probe(&self) -> Result<Identity> {
@@ -315,13 +321,17 @@ impl Session {
                     .len()
                     .min(BLOCK - filled)
                     .min((lease.span.end - offset) as usize - filled);
-                let mut w = writer.borrow_mut();
-                // A synchronous flush before reuse provides backpressure.
-                // This slot is empty at entry and never survives an issued write.
-                w.blocks[reader][0].bytes[filled..filled + n].copy_from_slice(&bytes[..n]);
-                filled += n;
-                bytes = &bytes[n..];
-                if filled == BLOCK || offset + filled as u64 == lease.span.end {
+                let mut handoff = false;
+                {
+                    let mut w = writer.borrow_mut();
+                    // A synchronous flush before reuse provides backpressure.
+                    // This slot is empty at entry and never survives an issued write.
+                    w.blocks[reader][0].bytes[filled..filled + n].copy_from_slice(&bytes[..n]);
+                    filled += n;
+                    bytes = &bytes[n..];
+                    if filled != BLOCK && offset + filled as u64 != lease.span.end {
+                        continue;
+                    }
                     let cmd = Command {
                         download: self.id,
                         lease: lease.clone(),
@@ -332,13 +342,16 @@ impl Session {
                     self.write(|| w.flush(reader))?;
                     offset += filled as u64;
                     filled = 0;
-                    // A slow single range should not delay a trial for a full
-                    // extent. This prefix only seeds a provisional comparison.
+                    // Include only the prefix's proportional share of setup.
+                    // A delayed grouped response need not finish all 16 MiB
+                    // before we can test a peer. No prefix trials on replay.
                     if self.adaptive && offset == 2 * BLOCK as u64 && lease.attempt == 1 {
-                        let elapsed = body.elapsed();
-                        if elapsed >= Duration::from_millis(35) && elapsed > headers {
+                        let pieces = (span.len() / offset) as u32;
+                        let elapsed = body.elapsed() + headers / pieces;
+                        if self.writing.get() < elapsed * 3 / 4 {
                             self.prefix.set(Some(elapsed));
                             self.window_opened.notify_one();
+                            handoff = true;
                         }
                     }
                     // Sync full interior extents even if the next read
@@ -358,6 +371,11 @@ impl Session {
                         w.plan.advance(&mut lease).map_err(Error::Protocol)?;
                         reader = w.attach(lease.clone())?;
                     }
+                }
+                // Buffered frames can keep this future ready. Release the
+                // writer and give the coordinator one turn before continuing.
+                if handoff {
+                    tokio::task::yield_now().await;
                 }
             }
         }
@@ -394,13 +412,17 @@ impl Session {
         let start = Instant::now();
         let mut scale = (self.adaptive && readers == 2).then(Controller::default);
         self.prefix.set(None);
+        self.shaping.set(Duration::ZERO);
+        self.writing.set(Duration::ZERO);
+        let recovered = w.borrow().plan.progress.durable;
         let point = |plan: &Plan| Point {
             wall: start.elapsed(),
             written: self.writing.get(),
             durable: plan.progress.durable,
             remaining: plan.pin.total - plan.progress.useful,
             useful: plan.progress.useful,
-            limited: !self.flow.unlimited(),
+            ceiling: self.flow.ceiling(),
+            shaping: self.shaping.get(),
         };
         let reserve = |plan: &mut Plan, policy: &Policy, lane| {
             // Recovery always uses individual missing extents. Fixtures can
@@ -438,7 +460,7 @@ impl Session {
                         if let Some(elapsed) = self.prefix.take() {
                             control.prefix(elapsed, at);
                         }
-                        if plan.attempt == 1
+                        if control.may_trial(plan.attempt, recovered, at)
                             && plan
                                 .window
                                 .iter()

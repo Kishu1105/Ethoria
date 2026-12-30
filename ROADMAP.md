@@ -2,9 +2,9 @@
 
 **Current phase · 5C — Warp performance and efficiency**
 
-**Latest completed · [5C.4B — Intelligent adaptive reader scaling](#phase-5c4b)**
+**Latest completed · [5C.4C — Resource-aware optimization and stabilization](#phase-5c4c)**
 
-**Next · [5C.4C — Resource-aware optimization and stabilization](#phase-5c4c)**
+**Next · [5C.5 — Comparative benchmarks](#phase-5c5--comparative-benchmarks)**
 
 Ethoria is a **pre-alpha Windows download manager**. Use **Normal** for downloads in the desktop app. **Warp** is a test-only prototype. The selector is a preview. Completing an engine milestone does not enable Warp in the app.
 
@@ -89,25 +89,27 @@ The timing thresholds remain experimental. Connection setup and server delays ca
 
 Experimental Warp starts an adaptive transfer with one reader. If enough work and connection capacity remain, a second reader can try a real range of the file. The [controller](src/download/warp/scaling.rs) uses completed pieces to compare how much data reaches disk per second with one reader and with two. If the benefit is too small, it lets the extra reader finish its current request and stops assigning it new work.
 
-Reader count and [request size](#phase-5c4a) are separate decisions. Both readers share one bandwidth allocation for the file. Global and per-host request limits still apply. The adaptive controller uses one reader for retries and avoids starting a second while a client-side speed limit applies.
+Reader count and [request size](#phase-5c4a) are separate decisions. Both readers share one bandwidth allocation for the file. Global and per-host request limits still apply. In 5C.4B, the controller used one reader for retries and whenever a client-side speed limit applied. [5C.4C](#phase-5c4c) refined both decisions.
 
 Short downloads and changing server delays can make the initial estimate unreliable. Warp remains **experimental and test-only**. The desktop app continues to use Normal mode.
 
 #### Phase 5C.4C
 
-**Next · Resource-aware optimization and stabilization**
+**Complete · Resource-aware optimization and stabilization**
 
-- Measure CPU time per verified GiB on systems with fewer cores. Compare serial and parallel verification under load.
-- Measure how much of a short download goes into connection setup. Vary response delays to see how request sizing and reader scaling affect each other.
-- Track Windows handles, private memory and working set across repeated downloads and cancellations. Identify which resources remain after cleanup and why.
-- Measure write, synchronization and file ownership checks separately. Look for safe ways to reduce recovery time while preserving file identity and integrity checks.
-- Test when a client-side bandwidth limit leaves room for a second reader. Check that files with different priorities make progress and each file keeps one share of the available bandwidth.
+Warp can try a second reader during the first response. It samples the first 512 KiB and considers response delay, time spent writing and the file’s available bandwidth. A speed limit can leave room for a second reader if one connection cannot fill it. When both readers slow down on a shared link, Warp can stop assigning work to the helper sooner. The helper finishes its current request before releasing its slot.
+
+On the first retry, Warp starts with one missing piece. Once it verifies and saves that piece, it can try two independent 4 MiB requests if enough work remains. Later retries stay serial. Warp still checks each piece and rereads the completed file. This recovery works within the current transfer. Recovery across restarts is planned for [Phase 5D](#phase-5d).
+
+Repeated tests with one reusable HTTP client covered completion, cancellation and interrupted transfers. They tracked memory, handles and tasks through connection pool expiry. **Warp remains experimental and test-only. Normal is the production desktop engine.**
 
 ### Phase 5C.5 — Comparative benchmarks
 
 Compare Normal, fixed-reader Warp and adaptive Warp under the same conditions. Use unrestricted transfers, per-connection limits, a shared cap, delayed responses and uneven readers. For comparisons with other clients, record actual concurrency and differences in verification or persistence.
 
-Report completion time through final verification, CPU time per GiB, peak memory, requests, connections and replayed bytes. Run paired trials in alternating order and report variability. Use the results to identify when Normal should remain the preferred mode.
+Check short-transfer reliability and CPU efficiency on four logical processors. Vary response delays, measure Windows file ownership checks and track retained resources after cleanup. Confirm that files with different priorities keep making progress under a shared limit. Report desktop and engine results separately.
+
+Report completion time through final verification, CPU time per verified GiB, peak memory, requests, connections and replayed bytes. Run paired trials in alternating order and report variability. Use the results to identify when Normal should remain the preferred mode.
 
 ## Phase 5D
 
@@ -155,5 +157,6 @@ Normal remains the default. Enabling Warp requires a separate review of the meas
 | [5C.3](#phase-5c3) | Independent piece and whole-file checks in one final reread using bounded buffers |
 | [5C.4A](#phase-5c4a) | Adaptive sizing of new requests based on response delays and delivery time |
 | [5C.4B](#phase-5c4b) | Adaptive selection between one and two readers using observed transfer rates |
+| [5C.4C](#phase-5c4c) | Earlier reader trials, bandwidth-aware scheduling and guarded parallel retry |
 
 See [Contributing](CONTRIBUTING.md) to propose a change. Use the [security policy](SECURITY.md) for private vulnerability reports.

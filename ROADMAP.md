@@ -2,9 +2,9 @@
 
 **Current phase · 5C — Warp performance and efficiency**
 
-**Latest completed · [5C.4C — Resource-aware optimization and stabilization](#phase-5c4c)**
+**Latest completed · [5C.5 — Comparative benchmarking and performance analysis](#phase-5c5)**
 
-**Next · [5C.5 — Comparative benchmarks](#phase-5c5--comparative-benchmarks)**
+**Current priority · [5C.6A — Storage efficiency and ownership validation](#phase-5c6a)**
 
 Ethoria is a **pre-alpha Windows download manager**. Use **Normal** for downloads in the desktop app. **Warp** is a test-only prototype. The selector is a preview. Completing an engine milestone does not enable Warp in the app.
 
@@ -17,8 +17,8 @@ Ethoria is a **pre-alpha Windows download manager**. Use **Normal** for download
 | 1–4 | Complete | Windows interface, Normal downloads, recovery, queue and bandwidth controls |
 | 5A–5B | Complete | Warp design, two-reader prototype and public source launch |
 | [5C](#phase-5c) | **Current** | Make parallel downloads efficient and decide when they help |
-| [5D](#phase-5d) | Planned | Save and safely recover segmented downloads |
-| [5E](#phase-5e) | Planned | Validate the Windows app and decide whether to enable Warp |
+| [5D](#phase-5d) | Planned | Persistent segmented recovery |
+| [5E](#phase-5e) | Planned | Production Warp integration and release readiness |
 | [6](#phase-6) | Planned | First public Windows beta build |
 
 The order reflects current priorities. Dates and release decisions depend on the evidence from each phase.
@@ -71,7 +71,7 @@ In controlled local tests, [parallel verification](src/download/warp/integrity.r
 
 ### Phase 5C.4
 
-**In progress · Adaptive connections and resource use**
+**Complete · Adaptive connections and resource use**
 
 #### Phase 5C.4A
 
@@ -103,13 +103,33 @@ On the first retry, Warp starts with one missing piece. Once it verifies and sav
 
 Repeated tests with one reusable HTTP client covered completion, cancellation and interrupted transfers. They tracked memory, handles and tasks through connection pool expiry. **Warp remains experimental and test-only. Normal is the production desktop engine.**
 
-### Phase 5C.5 — Comparative benchmarks
+### Phase 5C.5
 
-Compare Normal, fixed-reader Warp and adaptive Warp under the same conditions. Use unrestricted transfers, per-connection limits, a shared cap, delayed responses and uneven readers. For comparisons with other clients, record actual concurrency and differences in verification or persistence.
+**Complete · Comparative benchmarking and performance analysis**
 
-Check short-transfer reliability and CPU efficiency on four logical processors. Vary response delays, measure Windows file ownership checks and track retained resources after cleanup. Confirm that files with different priorities keep making progress under a shared limit. Report desktop and engine results separately.
+Local tests compared Normal with fixed and adaptive reader counts in experimental Warp. They measured time to a verified file, CPU use and how often readers worked simultaneously. A second connection can help when a server limits each connection separately. When all connections share one limit, another reader may add work without increasing the available bandwidth.
 
-Report completion time through final verification, CPU time per verified GiB, peak memory, requests, connections and replayed bytes. Run paired trials in alternating order and report variability. Use the results to identify when Normal should remain the preferred mode.
+The tests also identified time spent checking file ownership on Windows. Before defining what Warp saves for recovery, we need to understand which storage operations are essential, when extra requests help and how much CPU verification needs. These questions guide the three steps below. Warp remains **experimental and test-only**.
+
+### Phase 5C.6
+
+#### Phase 5C.6A
+
+**Current · Storage efficiency and ownership-validation optimization**
+
+Measure the cost of checking a partial file, writing at a specific offset and flushing data to disk. Look for repeated work while keeping every check for a changed directory, replaced file, reparse point or extra hard link. A piece must reach disk and pass verification before Warp records it as complete.
+
+#### Phase 5C.6B
+
+**Planned · Request grouping and adaptive scheduling**
+
+Reduce unnecessary HTTP requests. Test whether accounting for connection setup and changing response delays helps Warp decide when to group ranges or add a reader, especially near the end of a short transfer. Keep memory bounded and respect server limits.
+
+#### Phase 5C.6C
+
+**Planned · CPU optimization and performance validation**
+
+Investigate buffer allocations and reduce CPU time per verified GiB. Repeat tests on different processor configurations, including lower-core systems. Check sustained throughput, memory and handle use over repeated transfers before deciding whether more readers are justified.
 
 ## Phase 5D
 
@@ -158,5 +178,6 @@ Normal remains the default. Enabling Warp requires a separate review of the meas
 | [5C.4A](#phase-5c4a) | Adaptive sizing of new requests based on response delays and delivery time |
 | [5C.4B](#phase-5c4b) | Adaptive selection between one and two readers using observed transfer rates |
 | [5C.4C](#phase-5c4c) | Earlier reader trials, bandwidth-aware scheduling and guarded parallel retry |
+| [5C.5](#phase-5c5) | Comparative benchmarking and performance analysis across server limits and reader counts |
 
 See [Contributing](CONTRIBUTING.md) to propose a change. Use the [security policy](SECURITY.md) for private vulnerability reports.

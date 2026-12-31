@@ -4,7 +4,7 @@ Start small. A clear bug report, a better explanation of a confusing control or 
 
 ## Current focus
 
-Our next focus is **[Phase 5C.5 — Comparative benchmarks](ROADMAP.md#phase-5c5--comparative-benchmarks)**. [Phase 5C.4C](ROADMAP.md#phase-5c4c) added earlier reader trials, bandwidth-aware scaling and guarded parallel retry. Help compare Normal, fixed-reader Warp and adaptive Warp with reproducible local tests.
+Our current priority is **[Phase 5C.6A — Storage efficiency and ownership validation](ROADMAP.md#phase-5c6a)**. [Comparative testing](ROADMAP.md#phase-5c5) highlighted the cost of checking partial files on Windows. Help isolate that cost and test changes that preserve file safety.
 
 The [full roadmap](ROADMAP.md) covers CPU and memory work, adaptive connections, recovery and the Windows beta. Normal is the production desktop engine. Warp remains experimental and test-only. Contributions to Normal, accessibility, documentation and tests are welcome throughout these phases.
 
@@ -26,19 +26,17 @@ Start with a small experiment or regression test. Check [open pull requests](htt
 
 | Area | Starting point | Test idea |
 | --- | --- | --- |
-| CPU efficiency | [Measurement harness](src/download/warp/measure.rs) and [integrity checks](src/download/warp/integrity.rs) | Compare CPU seconds per verified GiB with four logical processors and with all processors available. Include final synchronization and verification. |
-| Short downloads | [Coordinator](src/download/warp/parallel.rs) and [reader controller](src/download/warp/scaling.rs) | Compare one, two and adaptive readers on files near the 32 MiB threshold. Separate cold and warm starts. Record early reader retirements, retries and time to verified completion. |
-| Variable delays | [Request policy](src/download/warp/sizing.rs) and [controller tests](src/download/warp/scaling_tests.rs) | Change response delays at the same byte offset in each run. Record request sizes, reader transitions and the time one reader spends waiting at the end. |
-| Windows resources | [Reader integration tests](src/download/warp/reader_tests.rs) | Reuse one HTTP client across completions, interruptions and cancellations. Track Windows handles, tasks and memory after cleanup and again after pooled connections expire. |
-| Storage costs | [Positional writer](src/download/warp/positional.rs) | Time writes, synchronization and Windows ownership checks separately. Preserve protection against file replacement and unexpected links. |
-| Client speed limits | [Loopback server](src/download/warp/loopback.rs) | Set a cap above and below one reader’s delivery rate. Check how quickly the transfer responds to a changed cap and whether the extra connection helps. |
-| Mixed priorities | [Grouped request tests](src/download/warp/group_tests.rs) | Run high- and low-priority files under a shared limit. Check that both make progress and that adding a reader never doubles a file’s bandwidth share. |
-| Safe retries | [Continuous scheduling tests](src/download/warp/continuous_tests.rs) | Interrupt a grouped request. Measure replayed bytes and recovery time, then verify that completed pieces stay intact and stale writes are rejected. |
-| Independent checks | [Storage tests](src/download/warp/storage_tests.rs) | Test altered piece data and a wrong expected whole-file hash separately. Include a short final block and check that both buffers can be reused after a read error. |
+| Windows filesystem performance | [File ownership checks](src/download/storage.rs) | Time directory resolution, opening the file for attributes and checking its identity separately. Compare an idle disk with a busy one. |
+| Ownership regressions | [Storage tests](src/download/warp/storage_tests.rs) | Replace a synthetic partial file or add a hard link between writes. Check that Warp refuses the next write and leaves unrelated files untouched. |
+| Safe positional writes | [Positional writer](src/download/warp/positional.rs) | Deliver pieces out of order, include a short final piece and interrupt a write. Check offsets and ensure an incomplete piece never counts as verified. |
+| Storage benchmarks | [Measurement harness](src/download/warp/measure.rs) | Use the same synthetic data and destination volume. Separate write time, time waiting for data to reach disk and the final reread. |
+| CPU and memory | [Verification](src/download/warp/integrity.rs) and [reader tests](src/download/warp/reader_tests.rs) | Record CPU seconds per verified GiB, peak private memory and retained handles after pooled connections expire. Repeat on a lower-end PC and report logical processor count. |
+| Synthetic network fixtures | [Loopback server](src/download/warp/loopback.rs) and [scheduling tests](src/download/warp/continuous_tests.rs) | Try a shared cap and a per-connection cap separately. Change the response delay partway through. Record how long readers overlap and check that verified pieces survive an interruption. |
 
 After [setting up a working copy](#set-up-a-working-copy), run these test groups from the repository root.
 
 ```powershell
+cargo test --locked --offline download::storage::tests
 cargo test --locked --offline scaling::tests
 cargo test --locked --offline reader_tests
 cargo test --locked --offline sizing::tests
